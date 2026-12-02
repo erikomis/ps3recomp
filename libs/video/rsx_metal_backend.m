@@ -2665,6 +2665,7 @@ static u32 s_eng_dropped;
 
 static u8* s_eng_stage;
 static u32 s_eng_stage_used, s_eng_stage_cap;
+static u32 s_eng_stage_hint;   /* what recent commits used: where the next arena starts */
 /* The staging arena is the contents of a shared MTLBuffer, handed to the
  * command buffer that reads it instead of being copied into a new one at
  * every commit. A committed arena goes back to this pool when the GPU has
@@ -3084,6 +3085,10 @@ static void eng_stage_hand_off(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
         (void)_unused;
         eng_stage_buffer_release(stage);
     }];
+    /* Follow growth at once and let it fall slowly: an arena that starts too
+     * small is copied at every doubling. */
+    { const u32 fall = s_eng_stage_hint - s_eng_stage_hint / 16u;
+      s_eng_stage_hint = s_eng_stage_used > fall ? s_eng_stage_used : fall; }
     s_eng_stage_buf = nil;
     s_eng_stage = NULL;
     s_eng_stage_cap = 0;
@@ -3101,7 +3106,7 @@ static int eng_stage_reserve(u32 bytes, u32* out_off)
     }
     if (start + bytes > s_eng_stage_cap) {
         u32 cap = s_eng_stage_cap ? s_eng_stage_cap : (4u << 20);
-        while (start + bytes > cap) cap *= 2u;
+        while (start + bytes > cap || (!s_eng_stage_cap && s_eng_stage_hint > cap)) cap *= 2u;
         /* A pool of its own: the caller is the FIFO walker, a PPU host thread
          * with no autorelease pool, and the driver's -contents autoreleases
          * the buffer. Without the pool that reference stayed until the thread
