@@ -4302,23 +4302,29 @@ s32 _cellSpursLFQueuePushBody(u64 queue_ea, u64 data_ea, u32 isBlocking)
         return CELL_SPURS_CORE_ERROR_AGAIN;
     }
 
-    u32 push_h5;
+    /* Reserving the slot, filling it and publishing h5 is one step under the
+     * line lock: several PPU threads push to one queue (Deadpool has five
+     * PoolThreads), and two that read the same h5 wrote the same slot and lost
+     * an entry. Raw accesses inside, see ef_w32. */
+    u32 push_h5, slot;
+    u16 next_h5;
     for (;;) {
-        const s32 pop_h4 = (s32)vm_read16(q + 0x06);
-        push_h5 = vm_read16(q + 0x08);
-        s32 count = (s32)push_h5 - pop_h4;
+        spu_lockline_lock();
+        push_h5 = ef_r16(q + 0x08);
+        s32 count = (s32)push_h5 - (s32)ef_r16(q + 0x06);      /* minus pop_h4 */
         if (count < 0) count += (s32)span;
         if ((u32)count < depth) break;
+        spu_lockline_unlock();
         if (!isBlocking) return CELL_SPURS_CORE_ERROR_AGAIN;   /* TryPush: full */
         Sleep(1);                                              /* Push: wait for a pop */
     }
-
-    const u32 slot = push_h5 >= depth ? push_h5 - depth : push_h5;
+    slot = push_h5 >= depth ? push_h5 - depth : push_h5;
     memcpy(vm_base + buffer + slot * size, vm_base + (u32)data_ea, size);
     __atomic_thread_fence(__ATOMIC_RELEASE);                   /* entry before the counter */
     /* Completed-push counter, wrapped at 2*depth (RPCS3 CompletePushPointer). */
-    const u16 next_h5 = (u16)((push_h5 + 1 >= span) ? 0 : push_h5 + 1);
-    vm_write16(q + 0x08, next_h5);
+    next_h5 = (u16)((push_h5 + 1 >= span) ? 0 : push_h5 + 1);
+    ef_w16(q + 0x08, next_h5);
+    ef_line_end(q);
     /* Publish h5 before scanning the parked list; the consumer publishes its
      * park before re-reading h5 (spu_lfq_wait_satisfied in the WAIT_SIGNAL
      * handler), so one of the two always sees the other. */
