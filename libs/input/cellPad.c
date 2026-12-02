@@ -179,6 +179,14 @@ static inline int pad_dir_axis(uint32_t ctl, int neg, int pos, int base)
 static ps3_host_input  s_input_local;
 static ps3_host_input* s_input = &s_input_local;
 ps3_host_input* ps3_pad_host_input(void) { return __atomic_load_n(&s_input, __ATOMIC_ACQUIRE); }
+/* Set once a window fills the block: port 0 then takes its keys and mouse, and
+ * the plain keyboard fallback (pad_poll_keyboard) stays off. */
+static int s_input_window;
+ps3_host_input* ps3_pad_host_input_for_window(void)
+{
+    __atomic_store_n(&s_input_window, 1, __ATOMIC_RELEASE);
+    return ps3_pad_host_input();
+}
 void ps3_pad_host_input_attach(ps3_host_input* in)
 {
     __atomic_store_n(&s_input, in ? in : &s_input_local, __ATOMIC_RELEASE);
@@ -195,13 +203,33 @@ static unsigned long long  s_sdl_scan_ms;   /* last device-list scan (pad_now_ms
 static int s_sdl_inited = 0;
 #endif
 
+/* A port with no device behind it: nothing pressed and both sticks CENTRED.
+ * Zero is not neutral for a stick -- 0 is full deflection up / left. Port 0 is
+ * served even with no device (see cellPadGetData), and with the SDL2 backend
+ * and no controller plugged in its state was the zeroed array: every title
+ * read both sticks pushed to the top-left corner. Twisted Metal's car drove
+ * itself in circles and its chase camera pitched up at the sky, so the
+ * player's own vehicle left the screen within seconds of a match starting.
+ * A pad unplugged mid-game kept its last report the same way. */
+static void pad_host_release(PadHostState* hs)
+{
+    memset(hs, 0, sizeof(*hs));
+    hs->analog_lx = hs->analog_ly = 128;
+    hs->analog_rx = hs->analog_ry = 128;
+}
+
 /* One poll at a time: the guest polls from several threads, and a poll that
  * opens or closes a controller must not race another one using it.
- * cellPadSetActDirect takes it too (it talks to the controller), but only
- * tries: when a poll holds it, that poll sends the new rumble. */
+ * cellPadSetActDirect takes it too (it talks to the controller). */
+#ifdef _WIN32
+  #define pad_yield() Sleep(0)
+#else
+  #include <sched.h>
+  #define pad_yield() sched_yield()
+#endif
 static volatile char s_poll_lock;
 static int  pad_lock_try(void) { return !__atomic_test_and_set(&s_poll_lock, __ATOMIC_ACQUIRE); }
-static void pad_lock(void)     { while (!pad_lock_try()) SwitchToThread(); }
+static void pad_lock(void)     { while (!pad_lock_try()) pad_yield(); }
 static void pad_unlock(void)   { __atomic_clear(&s_poll_lock, __ATOMIC_RELEASE); }
 
 /* CELL_PAD_STATUS_ASSIGN_CHANGES: a port whose reported connection changed
@@ -288,6 +316,163 @@ static void pad_rumble_levels(u8 small_on, u8 large, int pct, u16* lo, u16* hi)
     *hi = (u16)(h > 65535ul ? 65535ul : h);
 }
 
+/* Keyboard fallback for port 0.
+ *
+ * On a machine with no controller plugged in a title gets a pad that is reported
+ * present and never presses anything -- it can be watched but not played. That is
+ * what The Simpsons Arcade Game hit: it reached its attract loop and no input
+ * existed to start a game.
+ *
+ * Only fills in for port 0, only when the backend found no controller there, so a
+ * real controller always wins and nothing changes for a port that has one. Keys
+ * are read only while a window of THIS process is in the foreground, so typing in
+ * another application does not drive the game. Set PAD_NO_KEYBOARD=1 to
+ * disable it entirely.
+ *
+ * Arrows = d-pad, Z/X/A/S = cross/circle/square/triangle, Q/W = L1/R1,
+ * 1/2 = L2/R2, Enter = START, Tab = SELECT. The left stick mirrors the d-pad
+ * so a title that reads the stick instead is playable too.
+ *
+ * Where the keys come from: GetAsyncKeyState with the XInput backend; on macOS
+ * CGEventSourceKeyState, which needs no event tap and no window; elsewhere SDL's
+ * keyboard state, which is kept current by whoever pumps SDL's events (in
+ * practice the window of the video backend). PS3RECOMP_PAD_KEYBOARD_SDL selects
+ * the SDL source on macOS too, which is how the keyboard test is built. */
+#if PAD_BACKEND_XINPUT
+static int pad_host_window_focused(void)
+{
+    HWND fg = GetForegroundWindow();
+    if (!fg) return 0;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    return pid == GetCurrentProcessId();
+}
+static int pad_key_down(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; }
+#define PADKEY_UP VK_UP
+#define PADKEY_DOWN VK_DOWN
+#define PADKEY_LEFT VK_LEFT
+#define PADKEY_RIGHT VK_RIGHT
+#define PADKEY_Z 'Z'
+#define PADKEY_X 'X'
+#define PADKEY_A 'A'
+#define PADKEY_S 'S'
+#define PADKEY_Q 'Q'
+#define PADKEY_W 'W'
+#define PADKEY_1 '1'
+#define PADKEY_2 '2'
+#define PADKEY_RETURN VK_RETURN
+#define PADKEY_TAB VK_TAB
+#elif defined(__APPLE__) && !defined(PS3RECOMP_PAD_KEYBOARD_SDL)
+/* macOS: virtual key codes (Carbon HIToolbox/Events.h kVK_*), polled with CGEventSourceKeyState,
+ * which needs no event tap and no window. "Focused" is NSApplication.isActive of this process,
+ * queried through the Objective-C runtime so this file stays plain C. */
+/* The system headers are not included on purpose: ApplicationServices / objc.h clash with this
+ * project's own `bool` and GetCurrentThread/GetCurrentProcess names, so the three entry points
+ * are declared by hand (CGKeyCode is uint16_t, kCGEventSourceStateCombinedSessionState is 0). */
+extern unsigned char CGEventSourceKeyState(int stateID, unsigned short key);
+extern void* objc_getClass(const char* name);
+extern void* sel_registerName(const char* name);
+extern void objc_msgSend(void);
+static int pad_host_window_focused(void)
+{
+    void* cls = objc_getClass("NSApplication");
+    if (!cls) return 0;
+    void* app = ((void* (*)(void*, void*))objc_msgSend)(cls, sel_registerName("sharedApplication"));
+    return app && ((signed char (*)(void*, void*))objc_msgSend)(app, sel_registerName("isActive"));
+}
+static int pad_key_down(int key)
+{
+    return CGEventSourceKeyState(0, (unsigned short)key) != 0;
+}
+#define PADKEY_UP 126
+#define PADKEY_DOWN 125
+#define PADKEY_LEFT 123
+#define PADKEY_RIGHT 124
+#define PADKEY_Z 6
+#define PADKEY_X 7
+#define PADKEY_A 0
+#define PADKEY_S 1
+#define PADKEY_Q 12
+#define PADKEY_W 13
+#define PADKEY_1 18
+#define PADKEY_2 19
+#define PADKEY_RETURN 36
+#define PADKEY_TAB 48
+#elif PAD_BACKEND_SDL2
+/* Everywhere else the keyboard is SDL's: scancodes are physical keys, like the macOS codes above. The state is kept
+ * current by whoever pumps SDL's events (the window of the RSX backend); without a video subsystem nothing is ever
+ * pressed. "Focused" is that some window of this process has the keyboard focus. */
+static int pad_host_window_focused(void)
+{
+    return SDL_GetKeyboardFocus() != NULL;
+}
+static int pad_key_down(int key)
+{
+    return SDL_GetKeyboardState(NULL)[key] != 0;
+}
+#define PADKEY_UP SDL_SCANCODE_UP
+#define PADKEY_DOWN SDL_SCANCODE_DOWN
+#define PADKEY_LEFT SDL_SCANCODE_LEFT
+#define PADKEY_RIGHT SDL_SCANCODE_RIGHT
+#define PADKEY_Z SDL_SCANCODE_Z
+#define PADKEY_X SDL_SCANCODE_X
+#define PADKEY_A SDL_SCANCODE_A
+#define PADKEY_S SDL_SCANCODE_S
+#define PADKEY_Q SDL_SCANCODE_Q
+#define PADKEY_W SDL_SCANCODE_W
+#define PADKEY_1 SDL_SCANCODE_1
+#define PADKEY_2 SDL_SCANCODE_2
+#define PADKEY_RETURN SDL_SCANCODE_RETURN
+#define PADKEY_TAB SDL_SCANCODE_TAB
+#endif
+
+static void pad_poll_keyboard(void)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("PAD_NO_KEYBOARD") ? 1 : 0;
+    if (off) return;
+
+    PadHostState* hs = &s_host_state[0];
+    if (!pad_host_window_focused()) {
+        /* Release everything on focus loss, or a key held while alt-tabbing
+         * would stay down forever. */
+        hs->buttons = 0;
+        hs->analog_lx = hs->analog_ly = 128;
+        hs->analog_rx = hs->analog_ry = 128;
+        hs->connected = 1;
+        return;
+    }
+
+    static const struct { int vk; u16 btn; } map[] = {
+        { PADKEY_UP,     CELL_PAD_CTRL_UP },      { PADKEY_DOWN,  CELL_PAD_CTRL_DOWN },
+        { PADKEY_LEFT,   CELL_PAD_CTRL_LEFT },    { PADKEY_RIGHT, CELL_PAD_CTRL_RIGHT },
+        { PADKEY_Z,      CELL_PAD_CTRL_CROSS },   { PADKEY_X,     CELL_PAD_CTRL_CIRCLE },
+        { PADKEY_A,      CELL_PAD_CTRL_SQUARE },  { PADKEY_S,     CELL_PAD_CTRL_TRIANGLE },
+        { PADKEY_Q,      CELL_PAD_CTRL_L1 },      { PADKEY_W,     CELL_PAD_CTRL_R1 },
+        { PADKEY_1,      CELL_PAD_CTRL_L2 },      { PADKEY_2,     CELL_PAD_CTRL_R2 },
+        { PADKEY_RETURN, CELL_PAD_CTRL_START },   { PADKEY_TAB,   CELL_PAD_CTRL_SELECT },
+    };
+
+    u16 btns = 0;
+    for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++)
+        if (pad_key_down(map[i].vk)) btns |= map[i].btn;
+
+    hs->buttons   = btns;
+    hs->connected = 1;
+    hs->analog_lx = (u8)((btns & CELL_PAD_CTRL_LEFT) ? 0 :
+                         (btns & CELL_PAD_CTRL_RIGHT) ? 255 : 128);
+    hs->analog_ly = (u8)((btns & CELL_PAD_CTRL_UP) ? 0 :
+                         (btns & CELL_PAD_CTRL_DOWN) ? 255 : 128);
+    hs->analog_rx = hs->analog_ry = 128;
+    hs->trigger_l2 = (u8)((btns & CELL_PAD_CTRL_L2) ? 255 : 0);
+    hs->trigger_r2 = (u8)((btns & CELL_PAD_CTRL_R2) ? 255 : 0);
+
+    { static int said = 0;
+      if (!said && btns) { said = 1;
+          printf("[cellPad] keyboard fallback active on port 0 (no controller)\n");
+          fflush(stdout); } }
+}
+
 /* ---------------------------------------------------------------------------
  * XInput backend
  * -----------------------------------------------------------------------*/
@@ -348,92 +533,35 @@ static u8 pad_xinput_stick_to_u8(short raw, short deadzone)
     return (u8)val;
 }
 
-/* Keyboard fallback for port 0.
- *
- * The only backend here is XInput, so on a machine with no controller plugged
- * in a title gets a pad that is reported present and never presses anything --
- * it can be watched but not played. That is what The Simpsons Arcade Game hit:
- * it reached its attract loop and no input existed to start a game.
- *
- * Only fills in for port 0, only when XInput found nothing there, so a real
- * controller always wins and nothing changes for a port that has one. Keys are
- * read only while a window of THIS process is in the foreground, so typing in
- * another application does not drive the game. Set PAD_NO_KEYBOARD=1 to
- * disable it entirely.
- *
- * Arrows = d-pad, Z/X/A/S = cross/circle/square/triangle, Q/W = L1/R1,
- * 1/2 = L2/R2, Enter = START, Tab = SELECT. The left stick mirrors the d-pad
- * so a title that reads the stick instead is playable too. */
-#ifdef _WIN32
-static int pad_host_window_focused(void)
-{
-    HWND fg = GetForegroundWindow();
-    if (!fg) return 0;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
-    return pid == GetCurrentProcessId();
-}
-
-static void pad_poll_keyboard(void)
-{
-    static int off = -1;
-    if (off < 0) off = getenv("PAD_NO_KEYBOARD") ? 1 : 0;
-    if (off) return;
-
-    PadHostState* hs = &s_host_state[0];
-    if (!pad_host_window_focused()) {
-        /* Release everything on focus loss, or a key held while alt-tabbing
-         * would stay down forever. */
-        hs->buttons = 0;
-        hs->analog_lx = hs->analog_ly = 128;
-        hs->analog_rx = hs->analog_ry = 128;
-        hs->connected = 1;
-        return;
-    }
-
-    static const struct { int vk; u16 btn; } map[] = {
-        { VK_UP,     CELL_PAD_CTRL_UP },      { VK_DOWN,  CELL_PAD_CTRL_DOWN },
-        { VK_LEFT,   CELL_PAD_CTRL_LEFT },    { VK_RIGHT, CELL_PAD_CTRL_RIGHT },
-        { 'Z',       CELL_PAD_CTRL_CROSS },   { 'X',      CELL_PAD_CTRL_CIRCLE },
-        { 'A',       CELL_PAD_CTRL_SQUARE },  { 'S',      CELL_PAD_CTRL_TRIANGLE },
-        { 'Q',       CELL_PAD_CTRL_L1 },      { 'W',      CELL_PAD_CTRL_R1 },
-        { '1',       CELL_PAD_CTRL_L2 },      { '2',      CELL_PAD_CTRL_R2 },
-        { VK_RETURN, CELL_PAD_CTRL_START },   { VK_TAB,   CELL_PAD_CTRL_SELECT },
-    };
-
-    u16 btns = 0;
-    for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++)
-        if (GetAsyncKeyState(map[i].vk) & 0x8000) btns |= map[i].btn;
-
-    hs->buttons   = btns;
-    hs->connected = 1;
-    hs->analog_lx = (u8)((btns & CELL_PAD_CTRL_LEFT) ? 0 :
-                         (btns & CELL_PAD_CTRL_RIGHT) ? 255 : 128);
-    hs->analog_ly = (u8)((btns & CELL_PAD_CTRL_UP) ? 0 :
-                         (btns & CELL_PAD_CTRL_DOWN) ? 255 : 128);
-    hs->analog_rx = hs->analog_ry = 128;
-    hs->trigger_l2 = (u8)((btns & CELL_PAD_CTRL_L2) ? 255 : 0);
-    hs->trigger_r2 = (u8)((btns & CELL_PAD_CTRL_R2) ? 255 : 0);
-
-    { static int said = 0;
-      if (!said && btns) { said = 1;
-          printf("[cellPad] keyboard fallback active on port 0 (no XInput device)\n");
-          fflush(stdout); } }
-}
-#endif
+/* XInputGetState on a slot with nothing plugged in costs about 140 us (2 us on
+ * a connected one), and the backend is polled at least once a frame: three
+ * empty slots beside one pad were 0.6 ms of every frame on God of War HD's
+ * main thread. An empty slot is looked at again once a second, which is how
+ * soon a pad plugged in there is seen; the slots are staggered so one poll
+ * never pays for all of them. */
+#define PAD_EMPTY_RECHECK_MS 1000
+static unsigned long long s_pad_empty_until[PAD_MAX_HOST_PORTS];
 
 static void pad_poll_xinput(void)
 {
+    const unsigned long long now = pad_now_ms();
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+        if (s_pad_empty_until[i] && now < s_pad_empty_until[i]) {
+            s_host_state[i].connected = 0;
+            continue;
+        }
         XINPUT_STATE state;
         memset(&state, 0, sizeof(state));
 
         DWORD result = p_xi_get_state ? p_xi_get_state((DWORD)i, &state)
                                       : ERROR_DEVICE_NOT_CONNECTED;
         if (result != ERROR_SUCCESS) {
-            s_host_state[i].connected = 0;
+            pad_host_release(&s_host_state[i]);
+            s_pad_empty_until[i] = now + PAD_EMPTY_RECHECK_MS
+                                 + (unsigned long long)i * (PAD_EMPTY_RECHECK_MS / PAD_MAX_HOST_PORTS);
             continue;
         }
+        s_pad_empty_until[i] = 0;
 
         s_host_state[i].connected = 1;
         XINPUT_GAMEPAD* gp = &state.Gamepad;
@@ -559,24 +687,26 @@ static void pad_sdl_rumble_send(int i)
 /* ---- hot-plug ------------------------------------------------------------
  * A DualSense over Bluetooth drops off when it is switched off or idles, and
  * comes back as a NEW SDL device (a new instance id, maybe another index).
- * Opening controllers by device index == PS3 port and looking at the index
- * again on every poll misses that with Homebrew's SDL2 (sdl2-compat over
- * SDL3): a device index is resolved through a list that only
- * SDL_NumJoysticks() or the SDL2 event filter (installed with an SDL window,
- * which the Metal build never makes) refreshes, so the pad that came back
- * was never opened until the game was restarted.
+ * This used to open controllers by device index == PS3 port and ask
+ * SDL_IsGameController(port) again on every poll. With Homebrew's SDL2, which
+ * is sdl2-compat over SDL3, a device index is resolved through a list that is
+ * refreshed only by SDL_NumJoysticks() or by the SDL2 event filter (installed
+ * with an SDL window, which the Metal build never makes): the list kept the
+ * switched-off pad's instance id, SDL_IsGameController(0) stayed false, and
+ * the pad that came back was never opened until the game was restarted.
  *
- * Each poll drains SDL's joystick/controller events (nothing else here reads
- * them, and they pile up in the queue), closes a controller SDL says is gone,
- * by its own handle, and on a device event -- or every PAD_SDL_RESCAN_MS
- * while a port is free, in case someone else ate the event -- walks the
- * device list from SDL_NumJoysticks() and opens every game controller that
- * is not open yet: into the port its GUID had last (the same pad
- * reconnecting gets its port back), else the lowest free one. A new
- * controller starts with its motors off. The port reads connected again on
- * the next poll (cellPadGetInfo2 flags the change with
- * CELL_PAD_STATUS_ASSIGN_CHANGES for ports 1-3; port 0 is the virtual pad and
- * never reads disconnected). */
+ * Now each poll drains SDL's joystick/controller events (nothing else here
+ * reads them, and without a window nothing else does either, so they piled up
+ * in the queue), closes a controller SDL says is gone, by its own handle, and
+ * on a device event -- or every PAD_SDL_RESCAN_MS while a port is free, in
+ * case a window's event loop ate the event -- walks the device list from
+ * SDL_NumJoysticks() and opens every game controller that is not open yet:
+ * into the port its GUID had last (the same pad reconnecting gets its port
+ * back), else the lowest free one. A new controller starts with its motors
+ * off and no rumble left over. The port reads connected again on the next
+ * poll, and cellPadGetInfo/GetInfo2/PeriphGetInfo flag the change once with
+ * CELL_PAD_STATUS_ASSIGN_CHANGES (port 0 is the virtual pad and never reads
+ * disconnected). */
 #define PAD_SDL_RESCAN_MS 1000
 
 static int pad_sdl_port_of(SDL_JoystickID id)
@@ -597,7 +727,7 @@ static void pad_sdl_close(int p, int gone)
     s_sdl_controllers[p] = NULL;
     s_sdl_ids[p] = -1;
     memset(&s_rumble[p], 0, sizeof s_rumble[p]);
-    s_host_state[p].connected = 0;
+    pad_host_release(&s_host_state[p]);
 }
 
 /* Open every game controller SDL lists that no port has yet. */
@@ -633,7 +763,7 @@ static void pad_sdl_scan(void)
     }
 }
 
-/* Device changes since the last poll. */
+/* Device changes since the last poll; force = scan now (init). */
 static void pad_sdl_hotplug(int force)
 {
     int changed = force;
@@ -673,7 +803,7 @@ static void pad_poll_sdl2(void)
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
         SDL_GameController* gc = s_sdl_controllers[i];
         if (!gc) {
-            s_host_state[i].connected = 0;
+            pad_host_release(&s_host_state[i]);
             memset(&s_rumble[i], 0, sizeof s_rumble[i]);
             continue;
         }
@@ -752,6 +882,19 @@ static void pad_init_backend(void)
 {
     if (pad_sdl_off()) return;
     if (!s_sdl_inited) {
+        /* Face buttons by position, as on a PlayStation pad: SDL's A is
+         * the bottom one (Cross), B the right one (Circle). By default
+         * SDL 2 maps a Nintendo controller by its printed labels, which
+         * put Cross on the right (the button marked A) and Circle at the
+         * bottom: confirm and cancel swapped against a PS3 pad, with
+         * Square and Triangle swapped too. Everything a PS3 title shows
+         * is a PS3 symbol, so the position is what counts. Xbox and
+         * PlayStation pads are the same either way. Set before the
+         * subsystem is started (or found already started), so it holds for
+         * the first controller.
+         * SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1 in the environment
+         * still wins over this. */
+        SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
         if (SDL_WasInit(SDL_INIT_GAMECONTROLLER) == 0) {
             /* The game is not always the focused app: on macOS its window
              * can belong to another process (the launcher in
@@ -1067,8 +1210,6 @@ static void pad_poll_keys(int merge)
 
 static void pad_poll_backend(void)
 {
-    /* Benign race: two threads may poll in the same tick. That costs one extra
-     * sweep, never a missed or stale-forever read. */
     static unsigned long long s_last_ms = 0;
     unsigned long long now = pad_now_ms();
     if (s_last_ms && now - s_last_ms < PAD_POLL_INTERVAL_MS) return;
@@ -1084,9 +1225,7 @@ static void pad_poll_backend(void)
 #elif PAD_BACKEND_SDL2
     pad_poll_sdl2();
 #endif
-#ifdef _WIN32
-    if (!s_host_state[0].connected) pad_poll_keyboard();
-#else
+#ifndef _WIN32
     /* PS3_INPUT_MODE=keyboard: the game does not see the controllers. */
     if (pad_input_mode() == PAD_MODE_KEYBOARD)
         for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
@@ -1094,10 +1233,14 @@ static void pad_poll_backend(void)
             s_host_state[i].analog_lx = s_host_state[i].analog_ly = 128;
             s_host_state[i].analog_rx = s_host_state[i].analog_ry = 128;
         }
-    /* The keyboard and mouse always count; with a real pad on port 0 they
-     * are merged into it. */
-    pad_poll_keys(s_host_state[0].connected);
+    /* A window that records keys and mouse (ps3_pad_host_input_for_window)
+     * feeds port 0 through PS3_INPUT_MAP, merged with a real pad there. The plain
+     * keyboard fallback below would read the same keys twice. */
+    if (__atomic_load_n(&s_input_window, __ATOMIC_ACQUIRE))
+        pad_poll_keys(s_host_state[0].connected);
+    else
 #endif
+    if (!s_host_state[0].connected) pad_poll_keyboard();
     pad_track_assign();
     pad_unlock();
 }
@@ -1124,7 +1267,8 @@ s32 cellPadInit(u32 max_connect)
     s_pad_initialized = 1;
     s_max_connect = max_connect > CELL_PAD_MAX_PORT_NUM ? CELL_PAD_MAX_PORT_NUM : max_connect;
     memset(s_port_setting, 0, sizeof(s_port_setting));
-    memset(s_host_state, 0, sizeof(s_host_state));
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++)
+        pad_host_release(&s_host_state[i]);
 
     pad_lock();
     pad_init_backend();
@@ -1178,8 +1322,15 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
     if (!s_pad_initialized)
         return CELL_PAD_ERROR_NOT_OPENED;
 
-    if (port_no >= s_max_connect || !data_guest)
+    /* libio (FW 4.93) cellPadGetData: port_no > 126 (unsigned) or data == NULL
+     * is INVALID_PARAMETER; a port whose connection byte is not set is
+     * NO_DEVICE. libio has no comparison with max_connect, the byte is simply
+     * never set for a port the connect handler refused, and a port at or past
+     * max_connect is such a port. RPCS3 cellPad.cpp agrees. */
+    if (port_no >= CELL_MAX_PADS || !data_guest)
         return CELL_PAD_ERROR_INVALID_PARAMETER;
+    if (port_no >= s_max_connect)
+        return CELL_PAD_ERROR_NO_DEVICE;
 
     /* Build in a local host struct, then copy to guest memory big-endian. */
     CellPadData _d; CellPadData* data = &_d;
@@ -1250,6 +1401,17 @@ skip_inject: ;
         len = CELL_PAD_LEN_CHANGE_PRESS_ON;
 
     data->len = len;
+    /* Finalize this call's packet freshness before any injected hold budget
+     * advances. len=0 drain reads still build the ordinary payload, but do
+     * not consume a PAD_FILE report. See the emission contract below. */
+    {
+        static int always = -1;
+        if (always < 0) always = getenv("PAD_ALWAYS_CHANGE") ? 1 : 0;
+        if (!always && port_no < PAD_MAX_HOST_PORTS && data->len) {
+            if (!s_data_fresh[port_no]) data->len = 0;   /* nothing new: end the drain */
+            else                        s_data_fresh[port_no] = 0;
+        }
+    }
     /* button[0] is reserved and 0 on hardware; button[1] carries the pad mode
      * in its high nibble (0x7) and len/2 in its low one. GH3 drops any packet
      * whose button[0] is non-zero -- with len (8) there, every press was
@@ -1330,14 +1492,15 @@ skip_inject: ;
 
     /* PAD_FILE=<path> -- closed-loop input. Each poll, if the file holds a
      * button mask (same encoding as PAD_SCRIPT), press it for a fixed number
-     * of polls and empty the file. A driver outside the process can then look
-     * at the log or a frame dump, decide which screen the title is on, and
+     * of positive guest reports and empty the file on admission. A driver
+     * outside the process can look at the log or a frame dump, decide which
+     * screen the title is on, and
      * write the next button -- which a fixed time schedule cannot do, because
      * a menu system with several screens wanders when driven blind.
      *
      *   echo 0x0008 > pad.txt    # START
      *   echo 0x4000 > pad.txt    # CROSS
-     *   echo 0x0040 4 > pad.txt  # DOWN for 4 polls (menus auto-repeat a
+     *   echo 0x0040 4 > pad.txt  # DOWN for 4 reports (menus auto-repeat a
      *                            # long hold; the default is 40)
      */
     static u8 s_pf_stick[4]; static int s_pf_stick_n = 0;   /* PAD_FILE "S ..." */
@@ -1376,7 +1539,8 @@ skip_inject: ;
                   if (held_n > 0) { FILE* w = fopen(pf_path, "wb"); if (w) fclose(w); }
               }
           }
-          if (held_n > 0) { held_n--;
+          if (held_n > 0) {
+              if (data->len > 0) held_n--;
               data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(held_mask & 0xFF);
               data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF); }
       } }
@@ -1499,7 +1663,8 @@ emit:
      * call made that loop infinite: the main thread pegged one core inside
      * libpad and the title never got past its first rendered screen.
      *
-     * So hand out one packet per host report and report len = 0 for any read
+     * Freshness was finalized before input injection above. Hand out one
+     * packet per host report and report len = 0 for any read
      * after that until the next one arrives (pad_poll_backend sets the flag when
      * it actually re-polls, every PAD_POLL_INTERVAL_MS). That is what the
      * hardware does: a pad streams reports at a fixed rate whether or not
@@ -1512,14 +1677,6 @@ emit:
      * attack firing once.
      *
      * PAD_ALWAYS_CHANGE=1 restores the old always-a-packet behaviour. */
-    {
-        static int always = -1;
-        if (always < 0) always = getenv("PAD_ALWAYS_CHANGE") ? 1 : 0;
-        if (!always && port_no < PAD_MAX_HOST_PORTS && data->len) {
-            if (!s_data_fresh[port_no]) data->len = 0;   /* nothing new: end the drain */
-            else                        s_data_fresh[port_no] = 0;
-        }
-    }
     {
         unsigned int ea = (unsigned int)(uintptr_t)data_guest;
         {
@@ -1838,13 +1995,9 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
 #endif
 
 #if PAD_BACKEND_SDL2
-    if (changed) {
-        r->dirty = 1;                  /* a poll holding the lock sends it ... */
-        if (pad_lock_try()) {          /* ... else it goes now */
-            if (r->dirty) pad_sdl_rumble_send((int)port_no);
-            pad_unlock();
-        }
-    }
+    pad_lock();
+    pad_sdl_rumble_send((int)port_no);
+    pad_unlock();
 #endif
     (void)changed;
     return CELL_OK;
@@ -1855,8 +2008,12 @@ s32 cellPadClearBuf(u32 port_no)
     if (!s_pad_initialized)
         return CELL_PAD_ERROR_NOT_OPENED;
 
-    if (port_no >= CELL_PAD_MAX_PORT_NUM)
+    /* libio (FW 4.93) cellPadClearBuf: port_no > 126 -> INVALID_PARAMETER, a
+     * port that is not connected -> NO_DEVICE, as for cellPadGetData. */
+    if (port_no >= CELL_MAX_PADS)
         return CELL_PAD_ERROR_INVALID_PARAMETER;
+    if (port_no >= s_max_connect)
+        return CELL_PAD_ERROR_NO_DEVICE;
 
     /* Nothing to clear in our implementation -- state is polled fresh */
     return CELL_OK;

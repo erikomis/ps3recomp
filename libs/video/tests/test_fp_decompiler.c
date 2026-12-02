@@ -520,6 +520,189 @@ int main(void)
         check_absent("persp_off_no_helper", hlsl, "_rsx_inv_w");
     }
 
+    /* WPOS on an antialiased target held at its sample grid: every sample
+     * reads the centre of its pixel. A perspective-corrected texcoord keeps
+     * reading w from the same SV_POSITION, which the rewrite leaves alone. */
+    {
+        u8 prog[32];
+        put_word(prog + 0, OPC(0x01) | OUTMASK_ALL | INSRC(0));            /* MOV r0, WPOS */
+        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        put_word(prog + 8, 0);
+        put_word(prog + 12, 0);
+        put_word(prog + 16, OPC(0x17) | OUTMASK_ALL | OUTREG(1) | INSRC(6) | TEXU(0) | END);
+        put_word(prog + 20, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);              /* TEX r1, TC2 */
+        put_word(prog + 24, 0);
+        put_word(prog + 28, 1u << 31);
+        u32 nk = 0;
+        rsx_fp_decompile_buffered_ex(prog, sizeof prog, CTRL_32BIT, 0, hlsl, sizeof hlsl, &nk);
+        char before[sizeof hlsl];
+        memcpy(before, hlsl, sizeof hlsl);
+
+        check_true("wpos_grid_1x1_noop", rsx_fp_apply_wpos_grid(hlsl, sizeof hlsl, 1, 1) == 0 &&
+                                         !strcmp(before, hlsl));
+        check_true("wpos_grid_short_buffer",
+                   rsx_fp_apply_wpos_grid(hlsl, (u32)strlen(hlsl) + 8, 2, 1) == -1 &&
+                   !strcmp(before, hlsl));
+        check_true("wpos_grid_2x1", rsx_fp_apply_wpos_grid(hlsl, sizeof hlsl, 2, 1) == 1);
+        check("wpos_grid_first_line", hlsl,
+              "float4 main(PSInput input) : SV_TARGET {\n"
+              "    input.position.xy = floor(input.position.xy / float2(2, 1)) + 0.5;\n");
+        check("wpos_grid_inv_w_kept", hlsl, "_rsx_inv_w(input.position)");
+        check_true("wpos_grid_once", rsx_fp_apply_wpos_grid(hlsl, sizeof hlsl, 2, 1) == -1);
+
+        /* Two colour exports: the PSOutput entry point. */
+        put_word(prog + 16, OPC(0x01) | OUTMASK_ALL | OUTREG(2) | INSRC(0) | END); /* MOV r2, WPOS */
+        put_word(prog + 28, 0);
+        rsx_fp_decompile_buffered_ex(prog, sizeof prog, CTRL_32BIT, 0, hlsl, sizeof hlsl, &nk);
+        check_true("wpos_grid_mrt_2x2", rsx_fp_apply_wpos_grid(hlsl, sizeof hlsl, 2, 2) == 1);
+        check("wpos_grid_mrt_line", hlsl,
+              "PSOutput main(PSInput input) {\n"
+              "    input.position.xy = floor(input.position.xy / float2(2, 2)) + 0.5;\n");
+
+        /* No WPOS read: byte-identical. */
+        put_word(prog + 0, OPC(0x01) | OUTMASK_ALL | INSRC(1) | END);      /* MOV r0, COL0 */
+        rsx_fp_decompile_buffered_ex(prog, 16, CTRL_32BIT, 0, hlsl, sizeof hlsl, &nk);
+        memcpy(before, hlsl, sizeof hlsl);
+        check_true("wpos_grid_no_wpos_noop", rsx_fp_apply_wpos_grid(hlsl, sizeof hlsl, 2, 2) == 0 &&
+                                             !strcmp(before, hlsl));
+    }
+
+    /* WPOS follows the SET_SHADER_WINDOW convention through fp_alpha.y/.z in a
+     * buffered program; an unbuffered one has no fp_alpha and reads the host
+     * position as before. A program that does not read WPOS gets no helper. */
+    {
+        u8 prog[16];
+        u32 nk = 0;
+        put_word(prog + 0, OPC(0x01) | OUTMASK_ALL | INSRC(0) | END); /* MOV r0, WPOS */
+        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        put_word(prog + 8, 0);
+        put_word(prog + 12, 0);
+        rsx_fp_decompile_buffered_ex(prog, sizeof prog, CTRL_32BIT, 0, hlsl, sizeof hlsl, &nk);
+        check("wpos_buffered_read",   hlsl, "_rsx_wpos(input.position)");
+        check("wpos_buffered_helper", hlsl,
+              "#define _rsx_wpos(p) float4((p).x + fp_alpha.z, "
+              "(fp_alpha.y != 0.0 ? fp_alpha.y - (p).y : (p).y) + fp_alpha.z, (p).z, (p).w)");
+        rsx_fp_decompile(prog, sizeof prog, CTRL_32BIT, hlsl, sizeof hlsl);
+        check("wpos_unbuffered_identity", hlsl, "#define _rsx_wpos(p) (p)\n");
+
+        put_word(prog + 0, OPC(0x01) | OUTMASK_ALL | INSRC(1) | END); /* MOV r0, COL0 */
+        rsx_fp_decompile_buffered_ex(prog, sizeof prog, CTRL_32BIT, 0, hlsl, sizeof hlsl, &nk);
+        check_absent("wpos_no_read_no_helper", hlsl, "_rsx_wpos");
+
+    }
+
+    /* Per-source input precision modifiers: DWORD2 bits 19-21 (SRC0), 22-24
+     * (SRC1) and 25-27 (SRC2) clamp the operand after abs and before negate.
+     * 1 half, 2 fixed12, 3 fixed9, 4 saturate; 0 and 5-7 leave it alone. */
+    {
+        static const char* const range[8] = {
+            NULL, "-65504.0, 65504.0", "-2.0, 2.0", "-1.0, 1.0", "0.0, 1.0",
+            NULL, NULL, NULL };
+        static const char* const slot_name[3] = { "src0", "src1", "src2" };
+        for (int slot = 0; slot < 3; slot++) {
+            for (u32 v = 0; v < 8; v++) {
+                u8 prog[16];
+                u32 w1 = T_TEMP | REG(0) | SWZ_IDENT | EXEC_ALWAYS;
+                u32 w2 = T_TEMP | REG(0) | SWZ_IDENT;
+                u32 w3 = T_TEMP | REG(0) | SWZ_IDENT;
+                w2 |= v << (19 + 3 * slot);
+                put_word(prog + 0, OPC(0x04) | OUTMASK_ALL | OUTREG(1) | END); /* MAD r1, r0, r0, r0 */
+                put_word(prog + 4, w1);
+                put_word(prog + 8, w2);
+                put_word(prog + 12, w3);
+                rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT, hlsl, sizeof(hlsl));
+                char name[64], want[128];
+                snprintf(name, sizeof name, "prec_mod_%s_%u", slot_name[slot], v);
+                if (range[v]) {
+                    snprintf(want, sizeof want, "clamp((r[0]).xyzw, %s)", range[v]);
+                    check(name, hlsl, want);
+                } else {
+                    check_absent(name, hlsl, "clamp(");
+                }
+            }
+        }
+
+        /* abs is applied first, then the clamp, then the negate:
+         * MUL r1, -|r0|, r0 with SRC0 fixed9. */
+        u8 prog[16];
+        put_word(prog + 0, OPC(0x02) | OUTMASK_ALL | OUTREG(1) | END);
+        put_word(prog + 4, T_TEMP | REG(0) | SWZ_IDENT | EXEC_ALWAYS | (1u << 29) | (1u << 17));
+        put_word(prog + 8, T_TEMP | REG(0) | SWZ_IDENT | (3u << 19));
+        put_word(prog + 12, 0);
+        rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT, hlsl, sizeof(hlsl));
+        check("prec_mod_abs_clamp_negate", hlsl,
+              "-(clamp(abs((r[0]).xyzw), -1.0, 1.0))");
+    }
+
+    /* Soft-particle fade through the whole decompile: a synthetic, hand-encoded
+     * four-instruction program (not taken from any title) in the shape the
+     * clamp matters for, MUL r0, tex, |depth difference| with SRC1 fixed9.
+     *   TEX r1, TC0, unit 0          particle colour
+     *   TEX r5, TC1, unit 1          scene depth
+     *   ADD r5, r5, -{0.25}          minus the fragment's depth (inline const)
+     *   MUL r0, r1, |r5| (fixed9)    fade, END
+     * Without the clamp the colour is multiplied by the raw difference. */
+    {
+        u8 prog[80];
+        put_word(prog + 0, OPC(0x17) | OUTMASK_ALL | OUTREG(1) | INSRC(4) | TEXU(0));
+        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        put_word(prog + 8, 0);
+        put_word(prog + 12, 0);
+        put_word(prog + 16, OPC(0x17) | OUTMASK_ALL | OUTREG(5) | INSRC(5) | TEXU(1));
+        put_word(prog + 20, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        put_word(prog + 24, 0);
+        put_word(prog + 28, 0);
+        put_word(prog + 32, OPC(0x03) | OUTMASK_ALL | OUTREG(5));
+        put_word(prog + 36, T_TEMP | REG(5) | SWZ_IDENT | EXEC_ALWAYS);
+        put_word(prog + 40, T_CONST | SWZ_IDENT | (1u << 17));          /* -CONST */
+        put_word(prog + 44, 0);
+        for (int i = 0; i < 4; i++) put_float(prog + 48 + 4 * i, 0.25f);
+        put_word(prog + 64, OPC(0x02) | OUTMASK_ALL | OUTREG(0) | END);
+        put_word(prog + 68, T_TEMP | REG(1) | SWZ_IDENT | EXEC_ALWAYS);
+        put_word(prog + 72, T_TEMP | REG(5) | SWZ_IDENT | (1u << 18) | (3u << 22)); /* |r5|, fixed9 */
+        put_word(prog + 76, 0);
+        int n = rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT, hlsl, sizeof(hlsl));
+        check_true("soft_particle_count", n == 4);
+        check("soft_particle_body", hlsl,
+              "    { float4 _v = (float4)(rsx_tex[0].Sample(rsx_samp[0], ((input.tc0).xyzw).xy)); r[1].xyzw = _v.xyzw; }\n"
+              "    { float4 _v = (float4)(rsx_tex[1].Sample(rsx_samp[1], ((input.tc1).xyzw).xy)); r[5].xyzw = _v.xyzw; }\n"
+              "    { float4 _v = (float4)(((r[5]).xyzw) + (-((float4(0.25,0.25,0.25,0.25)).xyzw))); r[5].xyzw = _v.xyzw; }\n"
+              "    { float4 _v = (float4)(((r[1]).xyzw) * (clamp(abs((r[5]).xyzw), -1.0, 1.0))); r[0].xyzw = _v.xyzw; }\n");
+        check("soft_particle_export", hlsl, "    float4 _o = r[0];\n");
+
+        /* The same program with the modifier cleared keeps the raw operand. */
+        put_word(prog + 72, T_TEMP | REG(5) | SWZ_IDENT | (1u << 18));
+        rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT, hlsl, sizeof(hlsl));
+        check("soft_particle_no_mod", hlsl, "(((r[1]).xyzw) * (abs((r[5]).xyzw)))");
+        check_absent("soft_particle_no_mod_clamp", hlsl, "clamp(");
+    }
+
+    /* DDX + TXD on a gamma unit: a gamma TXD used to fail the whole program, so
+     * the engine dropped every draw through it. */
+    {
+        u8 prog[32];
+        u8 gamma[16] = {0};
+        u8 expand[16] = {0};
+        u32 nk = 0;
+        put_word(prog + 0, 0x15400680);   /* DDX h0.xy, h1 (xyzw) */
+        put_word(prog + 4, 0x1C9DC904);
+        put_word(prog + 8, 0x0001C800);
+        put_word(prog + 12, 0x0001C800);
+        put_word(prog + 16, 0x19081E9D);  /* TXD h14, unit 4, END */
+        put_word(prog + 20, 0x1C9D5D0C);  /* coord h3.zwzz */
+        put_word(prog + 24, 0x00015D08);  /* ddx   h2.zwzz */
+        put_word(prog + 28, 0x0001C90C);  /* ddy   h3.xyzw */
+        gamma[4] = 7;
+        int len = rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(
+            prog, sizeof prog, CTRL_32BIT, 0, 0, NULL, gamma, expand,
+            hlsl, sizeof hlsl, &nk);
+        check_true("txd_gamma_translates", len > 0);
+        check("txd_sample_grad", hlsl,
+              "rsx_tex[4].SampleGrad(rsx_samp[4], ((h[3]).zwzz).xy, ((h[2]).zwzz).xy, ((h[3]).xyzw).xy)");
+        check("txd_ddx", hlsl, "ddx((h[1]).xyzw)");
+        check("txd_gamma_wrap", hlsl, "_rsx_gamma_input(");
+    }
+
     printf("\n===========================================\n");
     printf("Results: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

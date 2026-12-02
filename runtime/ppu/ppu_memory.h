@@ -13,6 +13,7 @@
 
 #include "../../include/ps3emu/endian.h"
 #include "ppu_context.h"
+#include "../spu/spu_coh_bitmap.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -121,6 +122,13 @@ extern "C" {
 #endif
 extern int  g_resv_store_active;
 void        ppu_resv_break_store(uint64_t ea);
+/* PS3RECOMP_PPU_RESV_OPEN_COUNT (opt-in; ppu_loader.cpp): every load-reserve
+ * notes itself before it reads, and a store-conditional releases the note after
+ * it stores. g_resv_open_active is -1 until resolved, 0 off, 1 on, so the
+ * default path is one predictable branch. */
+extern int  g_resv_open_active;
+void        ppu_resv_open_note(ppu_context* ctx, uint32_t ea);
+void        ppu_resv_open_done(ppu_context* ctx);
 
 /* PPU <-> SPU lock-line coherence (runtime/spu/spu_coherency.c). A PPU store to
  * a 128-byte line an SPU has reserved with GETLLAR has to serialize through the
@@ -129,8 +137,9 @@ void        ppu_resv_break_store(uint64_t ea);
  * SPURS idle service parked in `rdch SPU_RdEventStat` learns work was posted.
  * Declared here rather than pulling spu_coherency.h into every HLE module.
  *
- * spu_coh_is_reserved is a load of a global that stays zero until an SPU
- * reserves its first line, so the ordinary store pays one predictable branch. */
+ * The stores test the bitmap inline (spu_coh_bitmap.h): a pointer that stays
+ * NULL until an SPU reserves its first line, so the ordinary store pays one
+ * predictable branch. */
 int         spu_coh_is_reserved(uint32_t addr);
 void        spu_lockline_lock(void);
 void        spu_lockline_unlock(void);
@@ -141,7 +150,7 @@ void        spu_coh_notify_write(uint32_t addr);
 
 #define VM_WRITE_COH(addr, src, n)                                            \
     do {                                                                      \
-        if (spu_coh_is_reserved((uint32_t)(addr))) {                          \
+        if (spu_coh_line_reserved((uint32_t)(addr))) {                        \
             spu_lockline_lock();                                              \
             memcpy(vm_ptr8((uint32_t)(addr)), (src), (n));                    \
             spu_coh_notify_write((uint32_t)(addr));                           \
@@ -236,7 +245,7 @@ static inline int vm_block_reserved(uint32_t guest_dst, size_t len)
     uint32_t first = guest_dst & ~127u;
     uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
     for (uint32_t line = first; ; line += 128u) {
-        if (spu_coh_is_reserved(line)) return 1;
+        if (spu_coh_line_reserved(line)) return 1;
         if (line == last) break;
     }
     return 0;
@@ -292,6 +301,7 @@ static inline uint32_t ppu_lwarx(ppu_context* ctx, uint32_t addr)
     /* Read the current value from memory (big-endian, so swap). */
     uint32_t raw;
     _Atomic(uint32_t)* atom = (_Atomic(uint32_t)*)vm_ptr32(addr);
+    if (g_resv_open_active) ppu_resv_open_note(ctx, addr);
     raw = atomic_load_explicit(atom, memory_order_acquire);
 
     ctx->reserve_addr  = addr;
@@ -307,6 +317,7 @@ static inline int ppu_stwcx(ppu_context* ctx, uint32_t addr, uint32_t val)
         /* No reservation or address mismatch -- fail */
         ppu_cr_set(ctx, 0, PPU_CR_SO * ppu_xer_get_so(ctx));
         ctx->reserve_valid = 0;
+        if (g_resv_open_active > 0) ppu_resv_open_done(ctx);
         return 0;
     }
 
@@ -333,6 +344,7 @@ static inline int ppu_stwcx(ppu_context* ctx, uint32_t addr, uint32_t val)
     }
 
     ctx->reserve_valid = 0;
+    if (g_resv_open_active > 0) ppu_resv_open_done(ctx);
 
     if (ok)
         ppu_cr_set(ctx, 0, PPU_CR_EQ | (PPU_CR_SO * ppu_xer_get_so(ctx)));
@@ -346,6 +358,7 @@ static inline int ppu_stwcx(ppu_context* ctx, uint32_t addr, uint32_t val)
 static inline uint64_t ppu_ldarx(ppu_context* ctx, uint32_t addr)
 {
     _Atomic(uint64_t)* atom = (_Atomic(uint64_t)*)vm_ptr64(addr);
+    if (g_resv_open_active) ppu_resv_open_note(ctx, addr);
     uint64_t raw = atomic_load_explicit(atom, memory_order_acquire);
 
     ctx->reserve_addr  = addr;
@@ -360,6 +373,7 @@ static inline int ppu_stdcx(ppu_context* ctx, uint32_t addr, uint64_t val)
     if (!ctx->reserve_valid || ctx->reserve_addr != addr) {
         ppu_cr_set(ctx, 0, PPU_CR_SO * ppu_xer_get_so(ctx));
         ctx->reserve_valid = 0;
+        if (g_resv_open_active > 0) ppu_resv_open_done(ctx);
         return 0;
     }
 
@@ -382,6 +396,7 @@ static inline int ppu_stdcx(ppu_context* ctx, uint32_t addr, uint64_t val)
     }
 
     ctx->reserve_valid = 0;
+    if (g_resv_open_active > 0) ppu_resv_open_done(ctx);
 
     if (ok)
         ppu_cr_set(ctx, 0, PPU_CR_EQ | (PPU_CR_SO * ppu_xer_get_so(ctx)));

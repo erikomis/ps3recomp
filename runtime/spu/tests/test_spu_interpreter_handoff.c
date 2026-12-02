@@ -41,12 +41,14 @@ static void tail_entry(spu_context* c) {
 static int queued_call;
 static void nested_entry(spu_context* c) {
     c->gpr[0] = spu_link(0x204);
+    uint32_t dr = c->drain_ret_pc; c->drain_ret_pc = 0x204;   /* as the lifter's bracket */
     c->host_depth++;
     c->pc = 0x4000;
     if (queued_call) g_spu_trampoline_fn = spu_indirect_branch;
     else spu_indirect_branch(c);
     spu_drain_call(c, 0x204);
     c->host_depth--;
+    c->drain_ret_pc = dr;
     c->gpr[20]._u32[0]++;
     finish(c);
 }
@@ -59,7 +61,7 @@ int main(int argc, char** argv) {
     ctx.status = SPU_STATUS_RUNNING;
     spu_begin_image(77);
     spu_register_function(0x200, helper);
-    if (strcmp(mode, "nested-return-unlifted"))
+    if (strcmp(mode, "nested-return-unlifted") && strcmp(mode, "nested-return-direct"))
         spu_register_function(0x204, wrong_continuation);
     spu_register_function(0x240, finish);
     if (!strcmp(mode, "top-zero")) spu_register_function(0, finish);
@@ -75,7 +77,9 @@ int main(int argc, char** argv) {
     } else if (!strcmp(mode, "top")) {
         word(0x4004, 0x30004800); /* bra 0x240 */
     } else if (!strncmp(mode, "nested-return", 13)) {
-        entry = nested_entry; queued_call = 1;
+        /* -direct: the bracket calls the dispatcher itself, as a lifted
+         * bisl does, so the interpreter runs before spu_drain_call starts. */
+        entry = nested_entry; queued_call = strcmp(mode, "nested-return-direct") != 0;
         word(0x204, 0x1C004A95); /* ai $21,$21,1: must NOT be interpreted */
         word(0x208, 0x30004800); /* bra 0x240 */
         word(0x4004, 0x35000000); /* bi $0 -> 0x204 */
@@ -96,6 +100,23 @@ int main(int argc, char** argv) {
     } else if (!strcmp(mode, "smc")) {
         word(0x4000, 0x40812003); /* il $3,0x240 (microstep supported) */
         word(0x4004, 0x35000180); /* bi $3 */
+    } else if (!strncmp(mode, "smc-ldst", 8)) {
+        /* A generated save/restore stub's shape: quadword stores and loads,
+         * then a branch. "smc-ldst" runs it on the microstep's load/store fast
+         * loop (LS diagnostics read as off); "smc-ldst-diag" leaves the gates
+         * unread, so the generic path runs it. Same result either way. */
+        if (!strcmp(mode, "smc-ldst")) g_spu_ls_watch_n = g_spu_ls_probe = g_spu_smc_watch = 0;
+        for (int k = 0; k < 4; k++) {
+            ctx.gpr[5]._u32[k] = 0x11223344u * (uint32_t)(k + 1);
+            ctx.gpr[6]._u32[k] = 0xA0B0C0D0u ^ (uint32_t)k;
+        }
+        ctx.gpr[1]._u32[0] = 0x3000;
+        word(0x4000, 0x40812003); /* il   $3,0x240 */
+        word(0x4004, 0x20FE0005); /* stqa $5,0x3F000 */
+        word(0x4008, 0x24008086); /* stqd $6,0x20($1) */
+        word(0x400C, 0x30FE0007); /* lqa  $7,0x3F000 */
+        word(0x4010, 0x34008088); /* lqd  $8,0x20($1) */
+        word(0x4014, 0x35000180); /* bi   $3 */
     } else if (!strcmp(mode, "stepcap") || !strcmp(mode, "negative-stepcap")) {
         word(0x4004, 0x04000082);
         word(0x4008, 0x30004800);
@@ -118,6 +139,17 @@ int main(int argc, char** argv) {
         puts("PASS"); return 0;
     }
     assert(ctx.gpr[21]._u32[0] == 0);
+    if (!strncmp(mode, "smc-ldst", 8)) {
+        for (int k = 0; k < 4; k++) {
+            const uint32_t v5 = ctx.gpr[5]._u32[k], v6 = ctx.gpr[6]._u32[k];
+            const uint8_t* a = &ctx.ls[0x3F000 + 4 * k];
+            const uint8_t* b = &ctx.ls[0x3020 + 4 * k];
+            assert(a[0] == (uint8_t)(v5 >> 24) && a[1] == (uint8_t)(v5 >> 16) &&
+                   a[2] == (uint8_t)(v5 >> 8) && a[3] == (uint8_t)v5);   /* big-endian in LS */
+            assert(b[0] == (uint8_t)(v6 >> 24) && b[3] == (uint8_t)v6);
+            assert(ctx.gpr[7]._u32[k] == v5 && ctx.gpr[8]._u32[k] == v6);
+        }
+    }
     if (!strncmp(mode, "stop", 4) || !strcmp(mode, "nested-stop") || !strcmp(mode, "halt")) {
         /* Baseline-equivalence controls, not assertions of architectural stop
          * correctness. The adapter's inherited numeric-stop-code behavior is

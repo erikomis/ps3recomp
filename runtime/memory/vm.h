@@ -21,6 +21,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <assert.h>
+#include "vm_watch_hooks.h"
 
 #ifdef _WIN32
   #define WIN32_LEAN_AND_MEAN
@@ -49,6 +50,13 @@ extern "C" {
 #define VM_STACK_REGION     0x10000000u      /* 256 MB stack region */
 
 #define VM_PPU_STACK_SIZE   0x00100000u      /* 1 MB default PPU stack */
+
+/* The top 16 MB of the stack region holds one private guest stack per host
+ * thread for HLE -> guest callbacks (ppu_guest_call). vm_stack_allocate()
+ * stops below it. */
+#define VM_CB_STACK_REGION  0x01000000u
+#define VM_CB_STACK_BASE    (VM_STACK_BASE + VM_STACK_REGION - VM_CB_STACK_REGION)
+#define VM_CB_STACK_SIZE    0x00040000u      /* 256 KB per host thread, 64 slots */
 
 /* Loader-owned main/worker TLS images. User allocations must skip this window. */
 #define VM_PPU_TLS_BASE     0x10F00000u
@@ -277,6 +285,7 @@ static inline int32_t vm_init(void)
 static inline void vm_shutdown(void)
 {
     if (!vm_base) return;
+    vm_watch_forget(0, UINT32_MAX, 1);
 
 #ifdef _WIN32
     VirtualFree(vm_base, 0, MEM_RELEASE);
@@ -295,6 +304,7 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
 {
     if (!VM_READY) return CELL_EFAULT;
     size = VM_ALIGN_UP(size, VM_PAGE_SIZE);
+    vm_watch_forget(addr, size, 1);
 
 #ifdef _WIN32
     if (!VirtualAlloc(vm_base + addr, size, MEM_COMMIT, PAGE_READWRITE))
@@ -311,6 +321,7 @@ static inline int32_t vm_protect(uint32_t addr, uint32_t size, int read, int wri
 {
     if (!VM_READY) return CELL_EFAULT;
     size = VM_ALIGN_UP(size, VM_PAGE_SIZE);
+    vm_watch_forget(addr, size, read && write);
 
 #ifdef _WIN32
     DWORD prot = PAGE_NOACCESS;
@@ -350,7 +361,7 @@ typedef struct vm_stack_alloc {
 static inline void vm_stack_alloc_init(vm_stack_alloc* sa)
 {
     sa->next_addr  = VM_STACK_BASE;
-    sa->region_end = VM_STACK_BASE + VM_STACK_REGION;
+    sa->region_end = VM_CB_STACK_BASE;   /* callback stacks above, see VM_CB_STACK_REGION */
 }
 
 /*

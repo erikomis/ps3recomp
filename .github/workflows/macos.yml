@@ -15,14 +15,14 @@ on:
 jobs:
   build:
     name: macOS arm64 (${{ matrix.build_type }})
-    runs-on: macos-14          # Apple Silicon runner
+    runs-on: macos-15          # Apple Silicon runner
     strategy:
       fail-fast: false
       matrix:
         build_type: [Debug, Release]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # glslang and spirv-cross turn the decompilers' HLSL into MSL for the
       # Metal backend's guest-shader path; without them CMake builds the
@@ -47,7 +47,7 @@ jobs:
       # endianness bugs most recently). Running them here means they guard both
       # platforms, not just whoever last ran them on Windows.
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
 
@@ -74,12 +74,44 @@ jobs:
           /tmp/test_savedata_fixed
           clang -std=gnu17 -I include                 libs/system/tests/test_savedata_root.c                 -Wl,-dead_strip -o /tmp/test_savedata_root
           /tmp/test_savedata_root
+          clang -std=gnu17 -I include                 libs/system/tests/test_sysconf.c libs/system/cellSysutil.c                 -Wl,-dead_strip -pthread -o /tmp/test_sysconf
+          /tmp/test_sysconf
+          clang -std=gnu17 -I include                 libs/system/tests/test_game_space.c                   -Wl,-dead_strip -o /tmp/test_game_space
+          /tmp/test_game_space
+
+      # ps3_env_once: one getenv per name, compiled as C and as C++ (ppu_fs.cpp
+      # includes it too).
+      - name: Run the ps3_env_once test
+        run: |
+          clang -std=gnu17 -Wall -Werror -I include -o /tmp/test_env_once tests/test_env_once.c
+          /tmp/test_env_once
+          clang++ -x c++ -std=c++17 -Wall -Werror -I include -o /tmp/test_env_once_cpp tests/test_env_once.c
+          /tmp/test_env_once_cpp
 
       - name: Run self-contained SPU helper tests
         run: |
           clang -std=gnu17 -I include -I runtime/spu \
                 -o /tmp/test_spu_helpers runtime/spu/tests/test_spu_helpers.c -lm
           /tmp/test_spu_helpers
+
+      # runtime/spu/tests/test_spu_int_neon.c and test_spu_float_neon.c check the
+      # SIMD helper forms against the exact scalar references. linux.yml runs the
+      # float one under -mavx2; the integer one was referenced by no workflow at
+      # all, so neither had ever been compiled for NEON on a real arm64 host.
+      # v0.18.0 lands four SIMD rewrites of spu_helpers.h, and a mis-merge there
+      # produces silently wrong float results rather than a build error, so these
+      # are the acceptance gate for that wave and they need to actually run.
+      - name: Run the SPU integer helper test (NEON)
+        run: |
+          clang -std=gnu17 -O2 -I include -I runtime/spu \
+                -o /tmp/test_spu_int_neon runtime/spu/tests/test_spu_int_neon.c -lm
+          /tmp/test_spu_int_neon
+
+      - name: Run the SPU float fast-path test (NEON)
+        run: |
+          clang -std=gnu17 -O2 -I include -I runtime/spu \
+                -o /tmp/test_spu_float_neon runtime/spu/tests/test_spu_float_neon.c -lm
+          /tmp/test_spu_float_neon
 
       # libnet over host sockets (PS3_NET_ONLINE), end to end on loopback: every
       # handler is called through the NID it registered under.
@@ -95,12 +127,27 @@ jobs:
           clang -std=gnu17 -I include -o /tmp/test_np_matching2 libs/network/tests/test_np_matching2.c
           /tmp/test_np_matching2
 
+      # sceNpSignaling for Matching2 room members: context ids from 1,
+      # ActivateConnection, the events a title's handlers get, the peer address.
+      - name: Run the sceNpSignaling room connection test
+        run: |
+          clang -std=gnu17 -I include -o /tmp/test_np_signaling_rooms libs/network/tests/test_np_signaling_rooms.c
+          /tmp/test_np_signaling_rooms
+
       # The player name: --username, PS3_NP_ONLINE_ID, the OS login online,
       # and PSN's online ID rules.
       - name: Run the player-name test
         run: |
           clang -std=gnu17 -I include -o /tmp/test_np_identity libs/network/tests/test_np_identity.c
           /tmp/test_np_identity
+
+      # The net-start dialog ends cancelled offline and connected with
+      # PS3_NET_ONLINE=1, its result word big-endian.
+      - name: Run the net-start dialog test
+        run: |
+          clang -std=gnu17 -I include -I libs/system -o /tmp/test_netctl_netstart libs/network/tests/test_netctl_netstart.c
+          /tmp/test_netctl_netstart
+          PS3_NET_ONLINE=1 /tmp/test_netctl_netstart
 
       # cellVideoOutSetGamma's float argument comes from f1, and the value
       # reaches the presenter.
@@ -109,15 +156,74 @@ jobs:
           clang -std=gnu17 -I include -o /tmp/test_avconf_gamma libs/misc/tests/test_avconf_gamma.c
           /tmp/test_avconf_gamma
 
-      # The draw engine's present with PS3_AA=fxaa and PS3_SHARPEN, on the
-      # runner's GPU: FXAA blends a staircase and nothing flat, CAS steepens
-      # a soft edge by the amount asked, and with both off it is a copy.
+      # The draw engine's present with PS3_AA=fxaa/smaa, PS3_SHARPEN,
+      # PS3_VIBRANCE and PS3_CONTRAST, on the runner's GPU: FXAA and SMAA
+      # blend a staircase and nothing flat, CAS steepens a soft edge by the
+      # amount asked, vibrance and contrast move colours as asked, and with
+      # all of them off it is a copy.
       - name: Run the Metal present post-processing test
         run: |
           clang -fobjc-arc -I include -I libs/video libs/video/tests/test_metal_present_post.m \
             -Wl,-dead_strip -framework Metal -framework Cocoa -framework QuartzCore \
             -o /tmp/test_metal_present_post
           /tmp/test_metal_present_post
+
+      # The engine's record cap: a full record array is submitted mid-frame,
+      # with the bound constants staged again, instead of dropping the rest
+      # of the frame. Again with a cap a title defines at build time.
+      - name: Run the Metal record cap test
+        run: |
+          clang -fobjc-arc -I include -I libs/video libs/video/tests/test_metal_record_cap.m \
+            -Wl,-dead_strip -framework Metal -framework Cocoa -framework QuartzCore \
+            -o /tmp/test_metal_record_cap
+          /tmp/test_metal_record_cap
+          clang -fobjc-arc -DENG_MAX_RECORDS=16384 -DRSX_TEST_EXPECT_MAX_RECORDS=16384 \
+            -I include -I libs/video libs/video/tests/test_metal_record_cap.m \
+            -Wl,-dead_strip -framework Metal -framework Cocoa -framework QuartzCore \
+            -o /tmp/test_metal_record_cap_16k
+          /tmp/test_metal_record_cap_16k
+      # PS3_UPSCALE=metalfx on the runner's GPU, into an offscreen "drawable":
+      # a window twice the picture's size gets MetalFX's output at that size
+      # (not black, not the bilinear frame, flat areas kept), a letterboxed
+      # one the fitted size with black around it, and a window no larger and
+      # the headless target are left alone. Unset, a larger window is still
+      # the bilinear stretch. Without MetalFX the option turns itself off and
+      # the fallback is checked instead.
+      - name: Run the Metal MetalFX upscale test
+        run: |
+          clang -fobjc-arc -I include -I libs/video libs/video/tests/test_metal_upscale.m \
+            -Wl,-dead_strip -framework Metal -framework Cocoa -framework QuartzCore \
+            -o /tmp/test_metal_upscale
+          /tmp/test_metal_upscale
+
+      # Host-surface mode (tools/host_window, rsx_host_surface.h) against a
+      # launcher fixture in the same process: init attaches and opens no
+      # window, engine and vtable presents land in the shared IOSurfaces,
+      # unread frames are reclaimed rather than stalling, a resize asks for
+      # new surfaces, `closed` reaches the pump, and a second init (what an
+      # exec brings up) attaches again.
+      - name: Run the Metal host-surface test
+        run: |
+          # The translator is C++17 (ps3types.h); a .cpp on a plain clang line
+          # is compiled as C++98, so it is built on its own line.
+          clang++ -std=c++17 -I include -I libs/video -c libs/video/rsx_shader_msl.cpp \
+            -o /tmp/rsx_shader_msl.o
+          clang -fobjc-arc -I include -I libs/video libs/video/tests/test_metal_host_surface.m \
+            libs/video/rsx_texture_layout.c libs/video/rsx_vertex_fetch.c libs/video/rsx_vp_decompiler.c \
+            libs/video/rsx_fp_decompiler.c /tmp/rsx_shader_msl.o -lc++ -Wl,-dead_strip \
+            -framework Metal -framework Cocoa -framework QuartzCore -framework IOSurface \
+            -o /tmp/test_metal_host_surface
+          /tmp/test_metal_host_surface
+
+      # The host window off screen: it logs leaving and coming back, its
+      # [RSX FPS] lines say hidden=1 meanwhile, and coming back shows the
+      # newest frame the game published while it was away.
+      - name: Run the host window off-screen test
+        run: |
+          clang -fobjc-arc -I libs/video tools/host_window/test_host_window_offscreen.m \
+            -framework AppKit -framework Metal -framework QuartzCore -framework IOSurface \
+            -o /tmp/test_host_window_offscreen
+          /tmp/test_host_window_offscreen
 
       # NAT traversal: probing psnr from the P2P socket, dropping psnr's
       # packets before the title sees them, punching toward peers.
@@ -126,12 +232,42 @@ jobs:
           clang -std=gnu17 -I include -o /tmp/test_np_nat libs/network/tests/test_np_nat.c
           /tmp/test_np_nat
 
+      # cellSysutilAvc2: the synchronous Load is exported under the NID titles
+      # import and its callback gets LOAD_SUCCEEDED and JOIN_SUCCEEDED.
+      - name: Run the Avc2 Load test
+        run: |
+          clang -std=gnu17 -I include -o /tmp/test_avc2_load libs/network/tests/test_avc2_load.c
+          /tmp/test_avc2_load
+
       # cellPadSetActDirect: the small motor is on/off at full strength, and
       # a rumble lasts until the title changes it (renewed from the pad poll).
       - name: Run the pad rumble test
         run: |
           clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_rumble libs/input/tests/test_pad_rumble.c $(sdl2-config --libs)
           /tmp/test_pad_rumble
+          clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_sensor_mode libs/input/tests/test_pad_sensor_mode.c $(sdl2-config --libs)
+          /tmp/test_pad_sensor_mode
+
+      # cellPad SDL hot-plug: a controller switched off and on again is
+      # reopened into its old port (fake SDL that behaves like sdl2-compat).
+      - name: Run the pad hot-plug test
+        run: |
+          clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_hotplug libs/input/tests/test_pad_hotplug.c $(sdl2-config --libs)
+          /tmp/test_pad_hotplug
+
+      # cellPad asks SDL for face buttons by position (not by printed label)
+      # before the controller subsystem starts.
+      - name: Run the pad face-button hint test
+        run: |
+          clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_face_button_hint libs/input/tests/test_pad_face_button_hint.c $(sdl2-config --libs)
+          /tmp/test_pad_face_button_hint
+
+      # cellPad keyboard fallback on port 0 (read through SDL here too, with a
+      # fake keyboard and focus; the real macOS source is CGEventSourceKeyState).
+      - name: Run the pad keyboard test
+        run: |
+          clang -std=gnu17 -DPS3RECOMP_PAD_KEYBOARD_SDL -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_keyboard libs/input/tests/test_pad_keyboard.c $(sdl2-config --libs)
+          /tmp/test_pad_keyboard
 
       # Drives a real NV4097 command buffer through cellGcm -> RSX -> the Metal
       # backend and asserts the presented pixel matches the guest clear colour.
@@ -159,6 +295,16 @@ jobs:
           # built-in run proves the check has teeth: it must fail.
           PS3RECOMP_METAL_HEADLESS=1 ./build/ps3recomp_host --shader
           PS3RECOMP_METAL_HEADLESS=1 ./build/ps3recomp_host --shader --frames=60
+          # User clip planes: the same triangle with plane 1 enabled through
+          # SET_USER_CLIP_PLANE_CONTROL. ENABLE_LT clips all of it (the clear
+          # colour stays), ENABLE_GE keeps it (red). With the register
+          # ignored --clip draws red, so that run must fail.
+          PS3RECOMP_METAL_HEADLESS=1 ./build/ps3recomp_host --clip
+          PS3RECOMP_METAL_HEADLESS=1 ./build/ps3recomp_host --clip-keep
+          if PS3RECOMP_ENG_USER_CLIP=0 PS3RECOMP_METAL_HEADLESS=1 ./build/ps3recomp_host --clip; then
+            echo "--clip passed with user clip planes off; the check is not checking"
+            exit 1
+          fi
           # A guest texture sampled by a guest fragment program: layout,
           # decode, upload, the CONTROL1 crossbar as a swizzle, and the
           # sampler registers. The quad is green and the texture is not.
@@ -176,6 +322,19 @@ jobs:
             echo "--mip-aniso passed without PS3_ANISO; the check is not checking"
             exit 1
           fi
+          # SET_TEXTURE_BORDER_COLOR: a quad sampling only outside [0,1]
+          # with wrap BORDER and a white border colour, blended over the
+          # clear. It must present white, and with PS3RECOMP_ENG_BORDER=0
+          # (every border transparent black, as before) it must fail.
+          PS3RECOMP_METAL_HEADLESS=1 ./build/ps3recomp_host --border
+          if PS3RECOMP_ENG_BORDER=0 PS3RECOMP_METAL_HEADLESS=1 ./build/ps3recomp_host --border; then
+            echo "--border passed with the border colour ignored; the check is not checking"
+            exit 1
+          fi
+          # A fragment program sampling a texture unit that is switched off
+          # reads transparent black, blended over the clear: the clear colour
+          # must come through, the texture behind the unit must not.
+          PS3RECOMP_METAL_HEADLESS=1 ./build/ps3recomp_host --unbound
           # Render-to-texture: a red triangle drawn into a colour surface of
           # the guest's own, then sampled by a full-screen quad through the
           # guest programs. The guest bytes behind that surface are green, so
@@ -273,6 +432,42 @@ jobs:
           test -x build/test_shader_msl
           ./build/test_shader_msl
 
+      # The polygon offset reaches the GPU: a constant-depth triangle drawn
+      # with SET_POLY_OFFSET_FILL and a bias lands 256 Z24 (or one Z16) steps
+      # deeper, and PS3RECOMP_ENG_POLY_OFFSET=0 draws it without.
+      - name: Run the Metal polygon offset test
+        run: |
+          test -x build/test_metal_poly_offset
+          ./build/test_metal_poly_offset
+          PS3RECOMP_ENG_POLY_OFFSET=0 ./build/test_metal_poly_offset
+
+      # SET_ZMIN_MAX_CONTROL reaches the GPU: a triangle in front of the near
+      # plane is clipped by default and clamped to depth 0 when the guest
+      # turns clipping off or the clamp on; PS3RECOMP_ENG_DEPTH_CLAMP=0 clips.
+      - name: Run the Metal depth clamp test
+        run: |
+          test -x build/test_metal_depth_clamp
+          ./build/test_metal_depth_clamp
+          PS3RECOMP_ENG_DEPTH_CLAMP=0 ./build/test_metal_depth_clamp
+
+      # The depth-bounds test, which Metal lacks, emulated in the fragment
+      # program: a bounded draw lands only where the STORED depth is inside
+      # the bounds; PS3RECOMP_ENG_DEPTH_BOUNDS=0 ignores the test.
+      - name: Run the Metal depth bounds test
+        run: |
+          test -x build/test_metal_depth_bounds
+          ./build/test_metal_depth_bounds
+          PS3RECOMP_ENG_DEPTH_BOUNDS=0 ./build/test_metal_depth_bounds
+
+      # Point size reaches the GPU: Metal leaves it undefined unless the vertex
+      # function writes it, so a point is drawn at SET_POINT_SIZE's size, at
+      # the vertex program's own when the output mask says so, and no larger
+      # than 64 pixels.
+      - name: Run the Metal point size test
+        run: |
+          test -x build/test_metal_point_size
+          ./build/test_metal_point_size
+
       # runtime/ppu/ is the one part of the runtime no CMake target builds --
       # it needs the lifter's per-game ppu_recomp.h. macOS has no recorded
       # baseline yet, so this reports its numbers and passes; the first run's
@@ -335,6 +530,9 @@ jobs:
           # SV_TARGETs a program that writes more than one export gets.
           clang -std=gnu17 -Wall -Wextra -I include -o /tmp/test_fp_decompiler libs/video/tests/test_fp_decompiler.c libs/video/rsx_fp_decompiler.c
           /tmp/test_fp_decompiler
+          # The D3D12 device order as pure logic (no D3D12 needed).
+          clang -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_d3d12_device_pick libs/video/tests/test_d3d12_device_pick.c
+          /tmp/test_d3d12_device_pick
           # The register-file draw engine's platform-neutral halves against a
           # stub backend -- surface keying and reallocation, render-target
           # aliasing on a texture bind, the texture cache's revalidation and
@@ -342,16 +540,29 @@ jobs:
           # restart cuts bounding topology expansion. Runs on Linux too.
           clang -std=gnu17 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_rsx_draw_engine libs/video/tests/test_rsx_draw_engine.c libs/video/rsx_draw_engine.c libs/video/rsx_dispatch.c libs/video/rsx_vertex_compact.c libs/video/rsx_texture_layout.c libs/video/rsx_vp_decompiler.c libs/video/rsx_fp_decompiler.c
           /tmp/test_rsx_draw_engine
+          PS3RECOMP_ENG_FEEDBACK_PER_PASS=1 /tmp/test_rsx_draw_engine
+          /tmp/test_rsx_draw_engine single
+          CC=clang python3 tools/test_rsx_texture_decode.py
           # The vertex fetch plan's stable ranges against the per-attribute
           # walk they are now computed without.
           clang -std=gnu17 -O2 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_vertex_fetch_plan libs/video/tests/test_vertex_fetch_plan.c libs/video/rsx_vertex_compact.c libs/video/rsx_dispatch.c
           /tmp/test_vertex_fetch_plan
+          # Preserve explicitly written current colors, including black,
+          # while keeping the unwritten ATTR3 compatibility default.
+          clang -std=gnu17 -O2 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_vertex_current_color libs/video/tests/test_vertex_current_color.c libs/video/rsx_vertex_compact.c libs/video/rsx_dispatch.c
+          /tmp/test_vertex_current_color
           clang -std=gnu17 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -I libs/video/tests -o /tmp/test_color_feedback_engine libs/video/tests/test_color_feedback_engine.c libs/video/rsx_dispatch.c libs/video/rsx_vertex_compact.c libs/video/rsx_texture_layout.c libs/video/rsx_vp_decompiler.c libs/video/rsx_fp_decompiler.c
           /tmp/test_color_feedback_engine
+          clang -std=gnu17 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_gcm_report_clock libs/video/tests/test_gcm_report_clock.c
+          /tmp/test_gcm_report_clock
           # The NV4097 method decoder on its own: the vertex-constant window is
           # 32 dwords and the registers after it are not constants.
           clang -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_rsx_transform_constants libs/video/tests/test_rsx_transform_constants.c libs/video/rsx_commands.c
           /tmp/test_rsx_transform_constants
+          # Vertex-program microcode and constant runs taken in one call leave the
+          # state exactly as the same words do one by one.
+          clang -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_rsx_vp_run libs/video/tests/test_rsx_vp_run.c libs/video/rsx_commands.c
+          /tmp/test_rsx_vp_run
           # Texture offsets are 31 bits; bit 31 is not an address bit.
           clang -std=gnu17 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_rsx_texture_offset libs/video/tests/test_rsx_texture_offset.c libs/video/rsx_dispatch.c
           /tmp/test_rsx_texture_offset
@@ -375,6 +586,22 @@ jobs:
         run: |
           clang -std=gnu17 -Wall -Wextra -o /tmp/test_guest_ptr_trap runtime/platform/tests/test_guest_ptr_trap.c
           /tmp/test_guest_ptr_trap
+
+      # Buffered stdout/stderr with a timed flush (runtime/platform/ps3_stdio.c):
+      # buffered by default, a line reaches the pipe within the flush interval,
+      # and nothing is lost at exit, on abort() or on a crash through the
+      # unhandled-exception filter; PS3_STDIO_UNBUFFERED=1 restores unbuffered.
+      - name: Run the stdio flush test
+        run: |
+          clang -std=gnu17 -Wall -Wextra -I runtime/platform -o /tmp/test_stdio_flush runtime/platform/tests/test_stdio_flush.c runtime/platform/ps3_stdio.c runtime/platform/win32_compat.c -lpthread
+          /tmp/test_stdio_flush
+
+      # PS3_DEV_FLASH may name several roots; the first one that holds the file wins
+      # (runtime/platform/ps3_dev_flash.c, shared by cellFs and the raw sys_fs).
+      - name: Run the dev_flash path test
+        run: |
+          clang -std=gnu17 -Wall -Wextra -o /tmp/test_dev_flash_path runtime/platform/tests/test_dev_flash_path.c runtime/platform/ps3_dev_flash.c
+          /tmp/test_dev_flash_path
 
       # The lv2 sync-primitive stress suite on host threads. Windows-only until
       # the shim grew joinable handles and multi-object waits; on Apple Silicon
@@ -421,6 +648,7 @@ jobs:
             runtime/platform/win32_compat.c \
             -lpthread -lm
           /tmp/test_spu_lockline_peer
+          PS3RECOMP_SPU_LIVE_HOLDERS=1 /tmp/test_spu_lockline_peer
 
       # A task parked in WAIT_SIGNAL, signalled by another SPU. libspurs does
       # that with PUTLLC on the taskset line, which never woke the parked
@@ -537,3 +765,20 @@ jobs:
             runtime/platform/win32_compat.c \
             -lpthread -lm
           /tmp/test_spurs_job_stack
+
+      # MFC transfers to the SPU thread local-store window (0xF0000000 +
+      # spu_num * 0x100000) move data between local stores: a GET reads the
+      # peer SPU's local store and a PUT writes it, never guest memory.
+      - name: Run the SPU thread local-store DMA test
+        run: |
+          clang -std=gnu17 -I include -I runtime/spu -I runtime/platform \
+            -o /tmp/test_spu_thread_ls_dma \
+            runtime/spu/tests/test_spu_thread_ls_dma.c \
+            runtime/spu/spu_drain.c runtime/spu/spu_lockstep.c \
+            runtime/spu/spu_coherency.c runtime/spu/spu_workload.c \
+            runtime/spu/spurs_policy.c runtime/spu/spurs_job.c \
+            runtime/spu/spu_tsp_weak.c runtime/spu/spu_vm_pagemap.c \
+            runtime/spu/spurs_policy_blob_weak.c runtime/spu/spu_interp.c \
+            runtime/platform/win32_compat.c \
+            -lpthread -lm
+          /tmp/test_spu_thread_ls_dma

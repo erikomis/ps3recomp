@@ -57,9 +57,15 @@ enum ps3_ft_kind {
     PS3_FT_GPU_EXEC    = 14, /* Metal: a command buffer's own GPU time, ending when the CPU saw it
                               * complete; who = render passes, a = depth resolves | colour copies << 16,
                               * b = 1 present / 0 flush */
+    PS3_FT_HLE         = 15, /* who = PPU tid, a = NID, b = guest lr: an HLE import call */
 };
 
-#if defined(_MSC_VER)
+/* selectany (a COMDAT "any": one definition kept, every object sees the same
+ * variable) under MSVC and MinGW. MinGW's weak definition is a PE weak external
+ * whose default is a per-object `.weak.<name>.<object>` symbol; linking C++
+ * objects that reach it through the .refptr indirection ended with the symbol
+ * undefined. */
+#if defined(_MSC_VER) || defined(__MINGW32__)
 #  define PS3_FT_SHARED __declspec(selectany)
 #else
 #  define PS3_FT_SHARED __attribute__((weak))

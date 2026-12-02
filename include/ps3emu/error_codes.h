@@ -104,7 +104,7 @@
 #define CELL_ERROR_BASE_FS              0x80010700
 #define CELL_ERROR_BASE_AUDIO           0x80310700
 #define CELL_ERROR_BASE_VIDEO           0x8002B100
-#define CELL_ERROR_BASE_GCM             0x80210700
+#define CELL_ERROR_BASE_GCM             0x80210000
 #define CELL_ERROR_BASE_NET             0x80130100
 #define CELL_ERROR_BASE_PAD             0x80121100
 #define CELL_ERROR_BASE_KB              0x80121200
@@ -117,6 +117,7 @@
 #define CELL_ERROR_BASE_JPG             0x80611300
 #define CELL_ERROR_BASE_FONT            0x80540000
 #define CELL_ERROR_BASE_SPURS           0x80410700
+#define CELL_ERROR_BASE_SPURS_TASK      0x80410900
 #define CELL_ERROR_BASE_FIBER           0x80410800
 #define CELL_ERROR_BASE_SYNC            0x80410100
 #define CELL_ERROR_BASE_USBD            0x80110100
@@ -137,12 +138,13 @@
 #define CELL_SYSUTIL_ERROR_SIZE             (CELL_ERROR_BASE_SYSUTIL | 0x03)
 #define CELL_SYSUTIL_ERROR_NUM              (CELL_ERROR_BASE_SYSUTIL | 0x04)
 
-/* pad errors */
+/* pad errors. libio (FW 4.93) returns 0x80121107 for a port with no connected
+ * device; 0x80121105 is its RESOURCE_ALLOCATION_FAILED. */
 #define CELL_PAD_ERROR_FATAL                (CELL_ERROR_BASE_PAD | 0x01)
 #define CELL_PAD_ERROR_INVALID_PARAMETER    (CELL_ERROR_BASE_PAD | 0x02)
 #define CELL_PAD_ERROR_ALREADY_OPENED       (CELL_ERROR_BASE_PAD | 0x03)
 #define CELL_PAD_ERROR_NOT_OPENED           (CELL_ERROR_BASE_PAD | 0x04)
-#define CELL_PAD_ERROR_NO_DEVICE            (CELL_ERROR_BASE_PAD | 0x05)
+#define CELL_PAD_ERROR_NO_DEVICE            (CELL_ERROR_BASE_PAD | 0x07)
 
 /* audio errors */
 #define CELL_AUDIO_ERROR_ALREADY_INIT       (CELL_ERROR_BASE_AUDIO | 0x01)

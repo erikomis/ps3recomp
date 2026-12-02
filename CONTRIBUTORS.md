@@ -476,6 +476,15 @@ came from this work.
   feedback snapshots (#352) and a split present (#351); atomic task signal
   bits (#340), job frames below cache buffers (#366), AVX2/SSE2 SPU float
   (#369, #370), and AIO reads that keep the fd's position (#376).
+- **v0.18.0, 5 PRs.** `SPU_PCSAMPLE` is read once at init instead of on every
+  DMA, with the regression test the competing fix lacked (#243). AVX2 estimate,
+  interpolation and float/int conversion helpers, four lanes at a time (#500).
+  In Vulkan, each draw gets its own vertices, indices, constants and descriptor
+  set rather than sharing one set across the frame (#536). A cellPad port with
+  no controller attached reports centred sticks instead of zero, which several
+  titles read as a stick held hard left (#496). The twistedmetal regression run
+  clears its FIOS file cache before starting, so a stale cache cannot make a
+  run look green (#498).
 
 
 ### undecuple — [@undecuple](https://github.com/undecuple)
@@ -496,7 +505,34 @@ came from this work.
   (#276), cellHttp (#260, #261), NP (#259, #323), EDAT klicensee (#274),
   lwcond layout (#277), cellFont (#324), SPURS argument ABI (#309, #310), SMC
   `lqa`/`stqa` (#268), and the MFC table (#272).
-
+- **v0.18.0, 11 PRs.** The published error-code bases move: GCM to
+  `0x80210000` and SPURS task codes onto their own `0x80410900` (#414) — the
+  one change in the batch a downstream port can see in a literal value. A
+  thread that has exited is gone and its id is not handed straight back out
+  (#415). The licence area answers as system parameter `0x0122` (#429).
+  cellVdec never returns handle 0 (#495). XInput is loaded at run time instead
+  of being imported, which also takes `xinput` off the Windows link line
+  (#494). stdout and stderr are buffered with a timed flush, and nothing is
+  lost at exit, on `abort()` or through the unhandled-exception filter (#524).
+  Five docs PRs: `SPU_LIFTER.md` (#425), the SPU workflow in `GETTING_STARTED`
+  and the porting guide (#426), prerequisites reconciled across five documents
+  (#427), template paths matched to the CMake (#428), and `CITATION.cff`
+  (#535).
+- **v0.19.0, 10 PRs.** The FIFO walker decodes the new-style JUMP (#675),
+  and the tile and zcull call lines print only in verbose mode (#676).
+  Fragment programs honour the per-source input precision modifiers (#670).
+  Both D3D12 renderers pick the high-performance adapter, with a WARP
+  fallback (#669). cellAdec decodes AC3 through the run-time FFmpeg loader
+  (#671). sceNpSignaling gives connections for Matching2 room members, with
+  context ids from 1 and `ActivateConnection` (#690), and cellSysutilAvc2
+  exports Load, Unload and the setters (#689). `vmaddfp`/`vnmsubfp` without a
+  libm call per lane (#674). MinGW: header-defined shared data with
+  `selectany`, and `timespec_get` on msvcrt (#668). `sync_stress` takes tick
+  differences modulo 2^32, so it passes after 24.8 days of uptime (#627).
+- **v0.20.0, 3 PRs.** Each PPU reservation context is registered once (#758);
+  the D3D12 GPU waits give up only on a removed device (#764); and
+  `cellGcmGetLastFlipTime` returns the system time of the last completed flip
+  (#783).
 
 ### robbe1912 — [@robbe1912](https://github.com/robbe1912)
 - **D3D12 fragment-program source capacity** (#230): a 256-instruction program
@@ -524,7 +560,98 @@ came from this work.
     dialogs (#251), and Sail (#252).
 - Guest spinlocks with a 32-bit atomic on LP64 hosts, an arm64 fault
   (#326, v0.16.0).
-
+- **v0.18.0, 45 PRs — the largest set in the release.** Three threads run
+  through it.
+  - **SPU dispatch and residency.** Streamed code regions are verified once
+    per load and then dispatched by residency (#420); resident-code ownership
+    is honoured when the interpreter rejoins lifted code (#419); a per-thread
+    cache sits in front of `spu_lifted_lookup`, on by default (#481).
+    Indirect-dispatch registry lookups (#436) and the per-thread MFC engine
+    lookup (#421) are memoized, and an image's fingerprint is reused while its
+    bytes are unchanged (#433). Lifter coverage verifies job-module regions
+    and embedded SPU programs, reports dispatch misses loudly rather than
+    silently, and handles spilled PPU jump tables (#444).
+  - **Exact float and coherency.** NEON float ops without scalar fix-up lanes
+    (#445), and opt-in `SPU_FLOAT_RZ` running single precision natively under
+    a round-toward-zero FPCR (#479). `GETLLAR` without the lock-line lock for
+    registered holders (#441), only the reserved lines of a PUT copied under
+    it (#484), a brief spin before parking on the POSIX lock-line lock (#443),
+    DMA event producers serialized against reservation-lost notifications
+    (#418), and the parked-task scan bounded on every committed lock line
+    (#450).
+  - **Draw engine and Metal.** A larger surface is reused only on the same
+    sample grid (#422), each texture key remembers where it was last found
+    (#438), the per-draw pipeline key is cheaper (#459), index runs append in
+    one pass (#465), and a draw's vertices are fetched attribute by attribute
+    (#458). `rsx_state` is handed only the methods with outside effects when
+    the draw engine is on (#466). The Metal staging arena records into a
+    pooled `MTLBuffer` (#440) with one reused depth-readback buffer (#461).
+  - Plus the diagnostics gates the release is named for: the GCM FIFO walker
+    stops calling `getenv` per packet (#437), the guest load/store watch hooks
+    go behind one inlined load (#483), the PUT poison scan runs only when it
+    can be reported (#454), and `PS3_TPROF` (#480) and `RSX_WALKER_PROF`
+    (#467) arrive as opt-in samplers.
+- **v0.19.0, 13 PRs.** The executable's primary thread priority is
+  honoured (#651), and completed callbacks are told apart from a missing
+  dispatch (#652). Address-only overlay registries reject unrelated large
+  GETs (#654). NEON `fi` and `cflts` on ARM64 (#677) and a four-lane SSE4.1
+  form of the single-precision helpers (#683). Vulkan R32F and RGBA32F colour
+  targets (#681), stale engine releases kept off live Vulkan objects (#682),
+  and explicit current vertex colours preserved (#658). sceNp answers
+  presence details and entitlement lists offline (#679), and Sail keeps its
+  allocator argument (#653). The runtime exports its probed SSE4.1
+  requirement to consumers (#678), macOS CI runs on `macos-15` (#680), and the
+  cellVoice port functions cite their SDK references (#487).
+- **v0.20.0, 40 PRs**, most of them opt-in and off by default.
+  - **Fixes**: event queues are published only once initialised, and pushed
+    under the table lock (#804); the HLE fast path writes the caller's TOC
+    slot, which left r2 = 0 on a fresh stack and stopped a title booting
+    (#805); a depth-0 SPU restart leaves no stale drain return point (#806);
+    glibc's static-TLS overhead is added to `CreateThread` stack sizes (#720);
+    the POSIX guest arena in the template is mapped 4 GB aligned, as `vm_init`
+    does (#723). `cellFsUnlink` through the PPU HLE deletes the file (#661),
+    and Sail keeps its Start and Stop call tokens (#663).
+  - **Graphics**: immediate vertices render in the live D3D12 backend (#662);
+    current-target feedback survives size aliases (#665); unbound Vulkan
+    engine units read as transparent black (#754); a depth-bounds snapshot is
+    re-taken into one texture, with a per-pass mode,
+    `PS3RECOMP_ENG_DEPTH_BOUNDS=2` (#755); texture register decodes are reused
+    across draws (#762); the Vulkan RSX backend builds on Windows (#746).
+  - **Presenting and pacing**: one host present per executed flip
+    (`PS3RECOMP_RSX_SINGLE_PRESENT=1`, #721), adaptive flip pacing
+    (`PS3RECOMP_GCM_FLIP_PACING=adaptive`, #724), direct Vulkan engine
+    presents (`PS3RECOMP_VK_DIRECT_PRESENT=1`, #738), and a present thread for
+    Metal (`PS3RECOMP_RSX_PRESENT_THREAD=1`, #741) and Vulkan (#752), which
+    keeps periodic frame dumps working (#818).
+  - **Wake-ups instead of polling**: the FIFO walker on an SPU write of put
+    (`PS3RECOMP_GCM_SPU_PUT_KICK=1`, with the template waiting on the kick,
+    #816) or a PPU store of it (`PS3RECOMP_GCM_PPU_PUT_KICK=1`, #817); the
+    SPURS coordinator on RSX releases to its request line
+    (`PS3RECOMP_RSX_RELEASE_LINE_WAKE=1`, #729) or a store there
+    (`PS3RECOMP_SPURS_STORE_WAKE=1`, #820); and per-worker SPURS wakes
+    (`PS3RECOMP_SPURS_WORKER_WAKE=1`, #819).
+  - **Cheaper bookkeeping**: live SPU holder counts
+    (`PS3RECOMP_SPU_LIVE_HOLDERS=1`, #731), open-reservation counts on the
+    PPU (`PS3RECOMP_PPU_RESV_OPEN_COUNT=1`, #732), a POSIX host thread pool
+    for async SPU tasks (`PS3RECOMP_SPU_TASK_POOL=1`, #733), and a deadline
+    yield for short `sys_timer_usleep` on POSIX
+    (`PS3RECOMP_USLEEP_SPIN_US`, #725). A guest page write watch
+    (`PS3RECOMP_VM_WRITE_WATCH=1`, #727) with preservation sessions (#728)
+    lets host caches prove guest data unchanged.
+  - **Diagnostics**: a Vulkan present-rate report (`PS3RECOMP_VK_FPS=1`,
+    #736), a render-target churn counter (`PS3RECOMP_RSX_TARGET_CHURN=1`,
+    #737), counts of the D3D12 vtable path's dropped draws and deferred flips
+    (`D3D12_DROP_STATS_EVERY`, #747), a per-transfer SPU PUT watch on one guest
+    word (`PS3RECOMP_SPU_PUT_WATCH`, #744), and interpreter, CTR64 and HLE TOC
+    regression fixtures (#722). A native OSK lifecycle with a headless host
+    (`PS3RECOMP_NATIVE_OSK`, #739).
+  - **Port tooling**: `tools/check_public_tree.py`, a content guard that keeps
+    game data and local paths out of a port's tree, and
+    `tools/fetch_sdk_pins.py` for a pinned SDK (#726);
+    `tools/ppu_function_splice.py`, which applies a lifter fix to an existing
+    lift one verified function at a time (#730); `tools/lift_hooks.py`,
+    pinned and round-trip-verified hooks in lifted sources (#743); and build
+    extensions and lifecycle callbacks in the project template (#742).
 
 ### Noah Peterson — [@NoahBPeterson](https://github.com/NoahBPeterson)
 Runs the *inFAMOUS* port.
@@ -534,6 +661,12 @@ Runs the *inFAMOUS* port.
 - **Exact VMX and branch decode in the PPU lifter** (#286): about 45 VMX ops
   that were no-ops, VSCR/CR6, BO/BI decoding, and 64-bit CTR.
 - Both are pieces of the LLE firmware and conformance work in #213.
+- **First to propose** (in #213, opened 7 Oct 2026) several changes that later
+  landed from other PRs without crediting him: the lifter's source-chunk size
+  option and the POSIX-safe stack scan (#216, #217), real lwmutex/lwcond locking
+  on POSIX (#225), and the VMX ops, `spu_disasm.py` immediates, SMC `lqa`/`stqa`
+  fix and MFC table that #214 lists as overlapping. Credit for those is shared
+  with him.
 
 ### erikomis — [@erikomis](https://github.com/erikomis)
 Fixes found bringing up *inFAMOUS 2* on the inFamous branch, sent to master as
@@ -553,6 +686,44 @@ well:
   sparse texture re-hashing (#375) and per-draw vertex spans (#357);
   `PS3_FTRACE` (#339), FP debug knobs (#336), `PS3_LANG` (#333),
   `PS3_GAMEDATA_ROOT` (#338) and full-strength rumble (#372).
+- **v0.18.0, 41 PRs**, and the macOS and Linux bring-up work is the spine of
+  it.
+  - **Raw SPUs run on POSIX** (#473) — each with its own program, `SPU_RunCntl
+    = 0` stopping a running one (#505), and raw-SPU images carrying a
+    parameter area the loader fills in (#538).
+  - **One window across an `exitspawn`** on macOS, via `tools/host_window` and
+    a Metal host-surface mode over shared IOSurfaces (#509), with the guest
+    moved off the main thread (#477) and the whole 32-bit guest space backed
+    on POSIX as it already was on Windows (#475). One host clock backs `mftb`,
+    system time and timers, through `mach_absolute_time` (#540).
+  - **SSE4.1 and AVX2 forms of the per-lane integer and quadword helpers**
+    (#512) — about 72 helpers, including a rewrite of `cbd`/`chd`/`cwd`/`cdd`
+    that drops their 16-byte control loops on every host, arm64 included.
+  - **Metal**: HLSL→MSL translations cached in memory and on disk (#511),
+    `SET_TEXTURE_BORDER_COLOR` honoured in the sampler (#476), and a vertex
+    program's position invariant compiling (#563).
+  - **The depth-snapshot chain**: a stale snapshot is released (#502) and a
+    snapshot is the region the texture names (#507) — the pair the eviction
+    work in #499 had to land behind.
+  - **New HLE surface**: `cellSysconfOpen`/`cellSysconfAbort` (#564),
+    `cellSysutilNpEula` answering through its callback (#542), sceNp tickets,
+    account region and network time as OFFLINE (#543), the cellNetCtl
+    net-start dialog (#503), `cellPadInfoSensorMode`/`SetSensorMode` (#565),
+    and `ps3_host_quit` so the close button and Cmd+Q reach the guest (#544).
+  - Plus `SPU_DIRECT` tail calls (#510), atomic `event_status` (#492),
+    `SPU_IRQWAIT_DIAG` (#491), per-thread HLE→guest callback stacks (#489),
+    `lift_jobmods` at the link base each header names (#488), and
+    `ppu_lifter --insn-patches` (#539).
+- **v0.19.0, 5 PRs.** `PS3_AA=smaa` (the reference SMAA 1x, high preset),
+  `PS3_VIBRANCE` and `PS3_CONTRAST` in the Metal present pass, all off by
+  default (#470). The depth-bounds test emulated where the backend has none
+  (#694), and `SET_ZMIN_MAX_CONTROL`'s depth clamp honoured (#693). cellGame
+  reports 40 GiB − 256 KiB free above 4 GiB, so `hddFreeSizeKB * 1024` cannot
+  wrap — inFAMOUS 2 refused to boot with 41.7 GB free (#692). And
+  `ps3_env_once()`, which looks an environment switch up once per name and
+  takes `getenv` off the SPURS job, workload dispatch and cellFs paths (#515).
+- **v0.20.0, 1 PR.** `PS3_UPSCALE=metalfx`, MetalFX spatial upscaling in the
+  Metal present pass, off by default (#785).
 
 ### deucebucket — [@deucebucket](https://github.com/deucebucket)
 - Reported that `fw_spu/` was tracking decrypted firmware PRXs and lifted C,
@@ -573,11 +744,303 @@ Fixes from a *SoulCalibur II HD* port
   most D3DCompile calls off the FIFO thread.
 - `cellGameBootCheck` game type from PARAM.SFO (#359), and the msg-dialog
   NONE/INVALID button codes (#360).
+- **v0.18.0, 9 PRs.** Shadow compare is `depth FUNC reference`, not the
+  reverse (#424) — it had been backwards, so every shadow test was inverted. A
+  depth surface read as a texture converts on the GPU, with eviction from full
+  surface and zeta tables (#499). 3D texel coordinates divide by depth (#482),
+  the vertex program branches on the transform branch bits with leaders up to
+  slot 544 (#485), WPOS counts pixels on antialiased targets (#446), and the
+  depth formats present their one channel on every crossbar source (#501). A
+  flip in the FIFO restores `ZSTENCIL_CLEAR_VALUE`, and a 0 clear value is the
+  near plane (#526). Frequency 1 under a modulo divider bit is one element for
+  the whole draw (#547). A thread created above its creator's priority runs
+  until it blocks, under `PS3_PRIO_START=1` (#416).
+- **v0.19.0, 13 PRs.** **Tiles over main memory are tiled for every RSX
+  access** (#569), where they had been read and written linearly; a title's
+  SPU depth-of-field job depends on it. DXT 3D textures go up as volumes in
+  NVIDIA's VTC slice order (#585), and a recreated depth target's snapshot is
+  released once (#604). The MSL cache names the translator by a hash of its
+  sources (#609). On macOS: a Quit menu item and no alert sound on a key
+  press (#613), a window that keeps its aspect ratio and
+  `PS3RECOMP_FULLSCREEN` (#614), and the pad-0 keyboard fallback there and
+  with SDL (#612). `PS3_DEV_FLASH` may name several roots (#605), cellAudio's
+  `AUDIO_WAV`/`AUDIO_PEAK` on the POSIX mix thread (#606),
+  `PS3RECOMP_ATRAC_LGPL=OFF` (#611), `ppu_loader` with MinGW GCC (#610), and
+  two tests linked and run in CI again (#607, #608).
+- **v0.20.0, 14 PRs.** SPU: the drain resume resolves through the resident
+  code spans, like indirect dispatch and the interpreter rejoin (#799); SPU
+  DMA maps the SPU thread local-store window at `0xF0000000 + spu_num *
+  0x100000` (#800); a lifted call bracket publishes its return pc for the
+  whole call (#801); and `sys_spu_thread_write_snr` reaches the policy
+  contexts of a SPURS instance's SPU threads (#802). `SPURS_IDLE_PROBE=0`
+  admits work as the real kernel does (#756). GCM: get is published before an
+  NV4097 semaphore release (#797), and `PS3RECOMP_GCM_REPORT_BUSY_SCALE` lets
+  `GET_REPORT` time stamps leave out the walker's drain time (#753). Metal
+  submits a full record array mid-frame instead of dropping the rest (#719),
+  and that cap and the draw engine's texture cache size can be set at build
+  time (#719, #798). cellSaveData gains `cellSaveDataUserListAutoLoad` and
+  `cellSaveDataUserListAutoSave` (#789), and its directory list carries each
+  save's `listParam` (#790). sceNpTrophy reports no required disk space once a
+  set is installed (#791), and `cellGemGetState` answers
+  `CELL_GEM_NOT_CONNECTED` for a missing controller (#792). On macOS,
+  `test_sys_fs` and `test_ppu_thread_join` link, and a POSIX detach waits for
+  a finished thread's epilogue (#717).
 
 ### kalpakprod — [@kalpakprod](https://github.com/kalpakprod)
 - `CELL_FS_O_*` flag values corrected so `O_CREAT` creates (#349).
 - `/dev_hdd1` maps to a writable host root with its cache directory (#350).
 - Syscall 14 classifies lock-line addresses by guest segment (#341).
+
+### rigaz29 — [@rigaz29](https://github.com/rigaz29)
+**The D3D12 backend's guest-shader pipeline, and the GCM FIFO walker.** 33 PRs
+in **v0.18.0**, their first release here, and the largest single body of new
+capability in it.
+- **D3D12 guest pipelines**: guest depth/stencil state and samplers are folded
+  into the guest-FP pipelines (#558), with depth surfaces per zeta offset that
+  are readable as textures and FP depth export (#559). Indexed triangle lists
+  are drawn with their own indices rather than being expanded (#530). Guest
+  textures stage through a shared upload ring with least-recently-used slots
+  (#579), vertices are converted once per draw (#518), and a small batch can be
+  held back across two flips (#583). The texture-slot SRVs that were
+  overwriting the SRV heap are gone (#557). New `D3D12_VSYNC=0` (#575) and
+  on-demand RenderDoc capture with resources named in guest terms (#561).
+- **GCM FIFO walker**: NOP runs are passed over and 3D method runs decoded a
+  command at a time (#554); vertex-program methods are taken first, with one
+  diagnostic gate per FIFO word instead of one per method (#548); the drain's
+  own ring recycle counts as the JUMP to begin (#553); `GCM_PARK_GRACE_MS`
+  bounds how long a park may stand (#531). GCM handlers run from blocked
+  semaphore waits on Windows (#576).
+- **PPU loader and lifter**: guest stores inline, to match the inline loads
+  (#573), on a cheaper access sequence — memory-model copy, one compare, a
+  branch hint (#574). The SPU reserved-line bitmap is tested inline on guest
+  stores (#534), and the reservation is re-checked once the lock-line lock is
+  held (#522).
+- **Diagnostics**: `SPU_INTERP_STATS` now says where the interpreter was
+  entered (#523), `PS3_SAMPLE_DRAIN=1` samples only the RSX drain thread (#520)
+  with exact attribution under `PS3_SAMPLE_RVAS` and a one-thread fast path
+  (#568), an ftrace span is recorded per HLE import call with its own report
+  section (#580), and the remaining hot debug switches are read once rather
+  than per event (#519, #521, #527).
+- Also: `sysPrxForUser` lwmutex on an atomic lock word with a fast path for
+  leaf HLE imports (#577), named runtime host threads (#567), the interpreter
+  rejoining inside resident regions (#525), per-hop hook fast paths (#533),
+  CMP (11-11-10) attribute decode (#529), swizzled decode that steps the offset
+  instead of re-interleaving each texel (#578), an empty XInput slot polled once
+  a second instead of every frame (#581), and `--merge-chunks` in the SPU
+  program build (#549).
+- **v0.19.0, 4 PRs from God of War HD and Ascension.** SPURS: `CellSpurs2`
+  with 32 workloads, `cellSpursInitializeWithAttribute2`, Taskset2/Task2 and
+  tasks an SPU creates (#629). GCM: `GCM_FIFO_SEGMENT` hands the command ring
+  out in segments, as libgcm does (#566); offset tables follow map and unmap,
+  a report waits for the SPU task round it signals, FP helpers are emitted on
+  branched programs, and X16 and DDX/DDY are handled (#635). PPU: per-thread
+  caches for HLE NID lookups, profiler breadcrumbs and indirect-call targets,
+  and exact VMX converts (#634).
+
+### MaChInEgUn3 — [@MaChInEgUn3](https://github.com/MaChInEgUn3)
+First release here, 5 PRs in **v0.18.0**.
+- **`VK_DRAW_BATCH=1`** records engine draws, snapshots, uploads and clears
+  into a single Vulkan submission instead of one per operation (#532), with
+  readback staging reused and changed textures refreshed in place (#552).
+- **WPOS follows the RSX's own window convention** — `SET_SHADER_WINDOW`
+  origin and pixel centres (#589).
+- Straight quadword load/store sequences run in the SMC microstep on a tight
+  loop (#571), and halt and `iret` longjmp without unwinding on 64-bit Windows
+  (#572).
+- **v0.19.0, 6 PRs.** **Relocatable SPU lifts** (#636): `spu_lifter.py
+  --reloc` lifts position-independent code once and runs it wherever a title
+  copies it in LS (one capture saw 299 loads at 299 addresses). Quadword LS
+  access as one load/store and a `pshufb` word swap on SSSE3 x86
+  (`SPU_LS_VEC`, #637). MFC parameter channel writes latch without `mfc_for`
+  (#626, applied by hand as its 14-line change). The lock-line spin sleeps
+  after about 1 ms (#666), the holder list is a contiguous, prefetched array
+  (#672), and `SPURS_IDLE_MAX` caps the kernel's idle back-off (#659).
+- **v0.20.0, 2 PRs.** The Vulkan engine honours the blend constant factors
+  (`0x8001`..`0x8004`) and `SET_BLEND_COLOR` (#782), and
+  `PS3_USLEEP_WAIT_US=<n>` waits sub-millisecond sleeps on a high-resolution
+  timer (#628).
+
+### xuxinsss — [@xuxinsss](https://github.com/xuxinsss)
+First release here, 2 PRs in **v0.18.0**.
+- **The runtime builds with plain MSVC (`cl`)**, not only clang-cl (#588) —
+  five files across the SPU and PPU, mostly SIMD intrinsics and statement
+  expressions that only the Clang front end accepted.
+- lv2 syscall 22 is registered as `_sys_process_exit` (#587).
+- **v0.19.0, 3 PRs.** The lifter recovers a module's TOC from the OPD
+  majority when there is no `.got` section name (#691); the main thread's
+  stack address and size are filled in after it registers (#596); and D3D12
+  presents the CPU-blit scanout when a frame has no RSX commands (#695).
+- **v0.20.0, 1 PR.** The default SPU workload registry holds 4096 entries,
+  up from 256, so the SPU Test benchmark's 1024 task-image fingerprints all
+  register (#787).
+
+### feanor-noldorin — [@feanor-noldorin](https://github.com/feanor-noldorin)
+First release here, 1 PR in **v0.18.0**.
+- **cellFs repositions the stream when a fd switches between reading and
+  writing** (#456), which the C library requires and the previous code did
+  not do — a read after a write returned bytes from the wrong offset. Comes
+  with two new tests.
+
+### Tzeentchnet — [@Tzeentchnet](https://github.com/Tzeentchnet)
+First release here, 1 PR in **v0.18.0**.
+- **Duplicate clear-presented flips are skipped in D3D12, and only those**
+  (#486) — the narrow form matters: a title that legitimately presents the
+  same cleared frame twice still gets both.
+- **v0.19.0, 2 PRs.** The Apple Silicon setup docs match CI (#656), and
+  macOS walker profiling is bounded by elapsed time (#657).
+- **v0.20.0, 2 PRs.** The release archives are a self-contained developer
+  SDK — template, scaffold sources, `libs/`, CMake modules and Python
+  requirements — so `PS3RECOMP_DIR` can point at an extracted bundle, and the
+  staged bundle builds and boots the synthetic title before it is archived
+  (#655). The live-draw D3D12 fence waits are validated (#713).
+
+### DriifterSelf — [@DriifterSelf](https://github.com/DriifterSelf)
+First release here, 5 PRs in **v0.19.0**.
+- **D3D12 descriptor capacity** (#600): descriptor ranges cover all 16
+  texture units instead of 4, the offscreen target limit goes from 16 to 64,
+  linear texture row pitch is tracked from `SET_TEXTURE_CONTROL3`, and
+  `D3D12_NO_DBG` turns off the debug layer.
+- `QUAD_STRIP` and `POLYGON` primitives in D3D12 (#617), and unnormalized
+  texture scaling in the fragment-program pipeline (#618).
+- Missing vertex attribute components expand with w = 1.0 (#597), and a
+  `cellSysutilNpEulaCheck` legacy stub (#616).
+- **v0.20.0, 10 PRs.** In the fragment program decompiler, `RSX_FP_SAFE_DIV=1`
+  guards `DIV`, `RCP` and `_rsx_inv_w` against zero-division NaNs, with the
+  NV40 infinities kept by default (#601). D3D12: the fallback projection
+  fires only on an all-zero matrix, so mirrored or rotated matrices with a
+  non-positive `c00` are no longer replaced (#771); slotted-VS FP PSO cache
+  entries stay valid across `vp_gen` bumps (#774); and the offscreen target
+  and shader/PSO caches are larger (#780). CMP (11-11-10) vertex components
+  are preserved (#775). lv2: `sys_gpio_set` and `sys_gpio_get` (630, 631), and
+  a guest stack unwind in the watchdog (#767); the HLE in-flight slot is
+  cleared when a handler returns (#776). Files: the transient retry loop
+  skips directories and `EINVAL` (#768), and guest `/dev/null` is the host
+  `NUL` device on Windows (#770). SPURS: `cellSpursGetJobChainId` (#777).
+
+### MaxLeiter — [@MaxLeiter](https://github.com/MaxLeiter)
+First release here, 7 PRs in **v0.19.0**: a conformance pass over lv2.
+- **Sync primitives** (#621): trylock `EDEADLK`, timeouts, rwlock timed locks
+  and destroy rules, lwmutex `EBUSY`.
+- **Events and threads**: event queue destroy honours its mode, and a timed
+  receive runs to an absolute deadline (#622); the Windows join no longer
+  frees the slot under the exiting thread (#623).
+- **SPU**: thread group destroy while running, start state and error returns
+  (#624); ordered channel wakeups, a masked `RdEventStat`, a word-sized SRR0
+  and an aligned atomic LSA (#619).
+- **Files**: SDK open flags and error codes in `sys_fs`, and
+  `EBADF`/`EMFILE`/`EINVAL`, file times and dot entries in cellFs (#620).
+- HLE heap `delete_heap` and bounds, and `boot_main`'s window close quitting
+  through `ps3_host_quit` (#625).
+
+### MatRanc — [@MatRanc](https://github.com/MatRanc)
+First release here, 9 PRs in **v0.19.0**.
+- **cellFs**: `cellFsAioWrite` alongside `cellFsAioRead` (#641), and
+  `cellFsFtruncate` on the active fd table (#645).
+- **cellGcm**: the context end at the wrap JUMP slot, `begin + size - 4`
+  (#648), and opt-in handler delivery from a dedicated thread,
+  `GCM_HANDLER_THREAD=1` (#647).
+- **cellSpurs**: `argTaskset` carried through the taskset attribute (#643),
+  `maxContention` clamped and `cellSpursRequestIdleSpu` implemented (#649).
+- `sys_memory_container_get_size` semantics fixed and syscall 350 registered
+  (#644); stereoscopic 3D resolutions reported unavailable by cellVideoOut
+  (#642); the templates use Vulkan on Linux when it is built (#640).
+- **v0.20.0, 20 PRs**, several from an *MLB The Show 16* port.
+  - **cellSpurs**: workload `maxContention` read from the guest stack (#646);
+    the task attribute's descriptor form auto-detected, which lets MLB's Bink
+    task decode movies (#708); real workload shutdown and wait, bounded by
+    `SPURS_SHUTDOWN_MS`, with the BUSY code the title retries on (#711);
+    `CellSpursQueue` at its SDK layout, and `cellSpursQueuePopBody` (#832);
+    the job `$sp` word 1 holds the available stack bytes (#829).
+  - **cellGcm**: the interrupt thread gets a guest PPU thread's host stack
+    (#698), `cellGcmSetPrepareFlip` returns the buffer id (#703), and an unmap
+    clears a mapping's partial last page (#704).
+  - **Files**: one AIO submit path and id space in cellFs, with AIO writes
+    pre-faulted (#700); failed and short writes reported (#705); one fd space
+    shared by `sys_fs` and cellFs (#707); `cellGameDeleteGameData` translates
+    its guest `dirName` (#830). Memory containers reserve from the default
+    pool (#699).
+  - **RSX**: `TXD` in the fragment decompiler (#701), the guest's polygon
+    offset in Vulkan, which MLB's shadow casters need (#702), and the
+    component remap for `Y16_X16_FLOAT` (#836).
+  - **Build and tests**: hardware `fmaf()` for VMX on arm64 (#834),
+    `PS3RECOMP_SPU_RETURN_ENTRIES` exposes `--return-entries` in CMake (#831),
+    the SPU `run_tests.sh` passes 11/11 (#709), and `test_ps3_tprof`'s
+    capture window is wide enough for macOS CI (#837).
+
+### StepanovGV2021 — [@StepanovGV2021](https://github.com/StepanovGV2021)
+First release here, 1 PR in **v0.19.0**.
+- **cellGcmSys reports 249 MiB of local memory** (#660). *Bleach: Soul
+  Resurrección*'s allocator keeps a block size in 28 bits; 256 MiB needs 29,
+  stored as zero, and the title spun at 100% CPU on its first allocation.
+
+### ohkora — [@ohkora](https://github.com/ohkora)
+First release here, 2 PRs in **v0.19.0**.
+- A contended `sys_lwmutex_trylock` returns `CELL_EBUSY` (#684), and cellPamf
+  reader calls on an uninitialised reader return `INVALID_ARG` (#685).
+- **v0.20.0, 1 PR.** A SPURS job chain carries on from where it stopped, and
+  a Run that finds the chain busy is no longer dropped (#784). *PlayStation
+  All-Stars Battle Royale* appends to its chain every frame; it re-ran every
+  job ever queued and froze on its title screen.
+
+### mmkzer0 — [@mmkzer0](https://github.com/mmkzer0)
+First release here, 1 PR in **v0.19.0**.
+- **The SPU interpreter decodes through one 2048-entry table** indexed by
+  `insn >> 21` (#688), generated by `tools/gen_spu_interp.py` and checked for
+  freshness, in place of a cascade of switches that a profile put at up to 37%
+  of an interpreted job queue's worker CPU. Decode only; execution is
+  unchanged.
+- **v0.20.0, 7 PRs.** **SPU semantics measured on a console** (#793): `fesd`
+  sign, invalid double-precision words, and `cflts`/`cfltu` at small scales.
+  **lv2** (#794): `sys_ppu_thread_exit` is syscall 41 and slot 42 answers
+  `ENOSYS`, from the stock firmware syscall table; semaphore and rwlock calls
+  pin their slot until they return; and a destroyed event queue waits for the
+  calls already inside it. Firmware answers in cellPad and cellGame for
+  `NO_DEVICE`, the port bound and `cellGamePatchCheck`'s PARAM (#795);
+  deleting a `sysPrxForUser` heap frees its blocks (#796). The POSIX cellAudio
+  mixer is paced on the clock at 187.5 blocks a second, with the device queue
+  as a guard, where it had run about 5% fast and let music drift behind the
+  picture (#826). An opt-in Apple AArch64 context switch for cellFiber
+  (`-DPS3RECOMP_FIBER_BACKEND=aarch64`, #827), and the Windows CI build on a
+  pinned LLVM 22 clang-cl (#828).
+
+### Dustin Robson — [@djrobson5](https://github.com/djrobson5)
+First release here, 4 PRs in **v0.20.0**, from a *Folklore* port on macOS.
+- **Pad face buttons map by position** (#810): on a Nintendo-layout pad the
+  bottom button is Cross, not the button printed A. This changes the default
+  for those pads; `SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1` restores the old
+  mapping.
+- A draw under a scissor the title wrote empty is dropped, rather than drawn
+  unclipped (#811); Folklore's empty gauges had drawn to the screen edge.
+- Metal writes `[[point_size]]`, so guest points draw at the size the RSX set
+  instead of the driver's choice (#813).
+- Opt-in sharing of one own-target copy between a pass's draws,
+  `PS3RECOMP_ENG_FEEDBACK_PER_PASS=1` (#814).
+
+### pedrowallybandeira — [@pedrowallybandeira](https://github.com/pedrowallybandeira)
+First release here, 3 PRs in **v0.20.0**.
+- `cellFsAllocateFileAreaWithoutZeroFill` gives the file its size (#714), and
+  `cellFsReadWithOffset` and `cellFsWriteWithOffset` in `ppu_fs` (#715).
+- A SPURS job chain's jobs see an SPU number its priority table allows
+  (#803).
+
+### zeropaulsy — [@zeropaulsy](https://github.com/zeropaulsy)
+First release here, 1 PR in **v0.20.0**.
+- **lwmutex unlock hands the lock to the oldest waiter** (#822), as lv2 does.
+  A thread that dropped and retook the lock in a loop always won the race, and
+  *LittleBigPlanet 2*'s init took about 70 s or never finished.
+
+### CapTiveEel20 — [@CapTiveEel20](https://github.com/CapTiveEel20)
+First release here, 1 PR in **v0.20.0**.
+- **On Windows, the timebase and system time count from host boot** (#788),
+  as on POSIX and on a PS3, rather than from the first call in the process.
+  *Civilization Revolution* had seeded the same map on every launch.
+
+### Lincoln16yyy — [@Lincoln16yyy](https://github.com/Lincoln16yyy)
+First release here, 1 PR in **v0.20.0**.
+- `ps3_hle_unresolved`, defined but never called, is wired in: each distinct
+  unresolved NID is reported once, `PS3_HLE_UNRESOLVED=ok|fail` works, and the
+  first hit dumps the call's registers and stack arguments (#697). The default
+  is unchanged.
 
 ---
 
@@ -588,6 +1051,10 @@ Fixes from a *SoulCalibur II HD* port
   standalone library by the [PPSSPP](https://github.com/hrydgard/ppsspp) project
   (`ext/at3_standalone`). LGPL-2.1-or-later, kept as a separable component; see
   its `README.txt` and `COPYING.LGPLv2.1`.
+
+- **SMAA** (used by the Metal engine's `PS3_AA=smaa`) — Jorge Jimenez et al.'s
+  [SMAA](https://github.com/iryoku/smaa), MIT. The AreaTex and SearchTex
+  tables and the MSL generated from the reference shader.
 
 ---
 
