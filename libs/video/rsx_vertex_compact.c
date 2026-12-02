@@ -413,6 +413,59 @@ static u64 rsx_vertex_remap_hash(u64 value)
     return value;
 }
 
+/* The remap for references that share one base and whose ids span a small
+ * range, which is nearly every indexed draw: a table lookup per reference
+ * instead of a hash and its cache misses. Same first-use order and result as
+ * the hash. Returns 0 to leave the draw to it. */
+static int rsx_vertex_remap_dense(
+    rsx_vertex_remap* remap, rsx_vertex_ref* refs, u32 count,
+    u32* unique_count)
+{
+    const u32 base = refs[0].base_index;
+    u32 lo = refs[0].vertex_id, hi = lo, other = 0;
+    for (u32 i = 1; i < count; i++) {               /* no exit: vectorizes */
+        const u32 id = refs[i].vertex_id;
+        other |= refs[i].base_index ^ base;
+        lo = id < lo ? id : lo;
+        hi = id > hi ? id : hi;
+    }
+    if (other) return 0;
+    const u32 span = hi - lo;                       /* one less than the size */
+    if (span >= 65536u && span / 4u >= count) return 0;
+    if (span >= 0x01000000u) return 0;
+    if (span >= remap->dense_capacity) {
+        u32 capacity = 4096u;
+        while (capacity <= span) capacity *= 2u;
+        void* dense = calloc(capacity, sizeof *remap->dense);
+        if (!dense) return 0;
+        free(remap->dense);
+        remap->dense = dense;
+        remap->dense_capacity = capacity;
+        remap->dense_stamp = 0;
+    }
+    if (!++remap->dense_stamp) {
+        memset(remap->dense, 0,
+               (size_t)remap->dense_capacity * sizeof *remap->dense);
+        remap->dense_stamp = 1u;
+    }
+    const u32 stamp = remap->dense_stamp;
+    u32 (* const dense)[2] = remap->dense;          /* locals: no reload per reference */
+    u32* const map = remap->occurrence_to_unique;
+    u32 unique = 0;
+    for (u32 i = 0; i < count; i++) {
+        const rsx_vertex_ref ref = refs[i];
+        u32* entry = dense[ref.vertex_id - lo];
+        if (entry[0] != stamp) {
+            entry[0] = stamp;
+            entry[1] = unique;
+            refs[unique++] = ref;
+        }
+        map[i] = entry[1];
+    }
+    *unique_count = unique;
+    return 1;
+}
+
 int rsx_vertex_remap_build(
     rsx_vertex_remap* remap, rsx_vertex_ref* refs, u32 count,
     u32* unique_count)
@@ -431,6 +484,9 @@ int rsx_vertex_remap_build(
         remap->occurrence_to_unique = occurrences;
         remap->occurrence_capacity = count;
     }
+
+    if (rsx_vertex_remap_dense(remap, refs, count, unique_count))
+        return 1;
 
     if (count > UINT_MAX / 2u)
         return 0;
@@ -501,6 +557,7 @@ void rsx_vertex_remap_destroy(rsx_vertex_remap* remap)
         return;
     free(remap->occurrence_to_unique);
     free(remap->slots);
+    free(remap->dense);
     memset(remap, 0, sizeof(*remap));
 }
 

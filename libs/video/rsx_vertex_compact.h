@@ -44,6 +44,10 @@ typedef struct rsx_vertex_remap {
     rsx_vertex_remap_slot* slots;
     u32 slot_capacity;
     u32 generation;
+    /* By vertex id, for a draw whose ids span a small range: (stamp, unique). */
+    u32 (*dense)[2];
+    u32 dense_capacity;
+    u32 dense_stamp;
 } rsx_vertex_remap;
 
 typedef struct rsx_vertex_fetch_attr {
