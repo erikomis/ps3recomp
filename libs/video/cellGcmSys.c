@@ -1399,6 +1399,25 @@ static void nv0039_copy(void)
     }
     const u32 pin = s_nv0039.pitch_in ? s_nv0039.pitch_in : len;
     const u32 pout = s_nv0039.pitch_out ? s_nv0039.pitch_out : len;
+    if (s_nv0039.in_dma == 0x66626660u) {
+        /* CELL_GCM_CONTEXT_DMA_TO_MEMORY_GET_REPORT: the local report area, not
+         * local memory (cellGcmSetTransferReportData; RPCS3 gives it its own
+         * region). Read as VRAM, a title got whatever was drawn there as its
+         * occlusion results: Deadpool culled walls and floors in plain sight. */
+        const int dst_local = s_nv0039.out_dma != 0xFEED0001u && s_nv0039.out_dma != 0xBAD68000u;
+        const u32 dst = cellGcmResolveLocated(dst_local, s_nv0039.off_out);
+        if (!dst) return;
+        for (u32 y = 0; y < lines; y++)
+            for (u32 x = 0; x + 16u <= len; x += 16u) {
+                const u32 idx = (s_nv0039.off_in + y * pin + x) / 16u;
+                if (idx >= CELL_GCM_MAX_REPORT_COUNT) break;
+                u8 r[16] = {0};                  /* big-endian: u64 timer, u32 value, u32 zero */
+                for (u32 k = 0; k < 8; k++) r[k] = (u8)(s_report_data[idx].timestamp >> (56u - 8u * k));
+                for (u32 k = 0; k < 4; k++) r[8 + k] = (u8)(s_report_data[idx].value >> (24u - 8u * k));
+                gcm_store(dst + y * pout + x, r, 16u);
+            }
+        return;
+    }
     const int src_local = s_nv0039.in_dma != 0xFEED0001u && s_nv0039.in_dma != 0xBAD68000u;
     const int dst_local = s_nv0039.out_dma != 0xFEED0001u && s_nv0039.out_dma != 0xBAD68000u;
     const u32 src = cellGcmResolveLocated(src_local, s_nv0039.off_in);
