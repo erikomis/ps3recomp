@@ -3286,7 +3286,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
                 uint32_t sp = (uint32_t)ctx->gpr[1];
                 /* Raw stack dump (16 words) so we can see the frame layout. */
                 { char rd[500]; int rp = snprintf(rd, sizeof rd, "      STACK@%08X:", sp);
-                  for (int i = 0; i < 16 && sp + i*4 < 0x10000000u; i++)
+                  for (int i = 0; i < 16 && ppu_dump_readable(sp + i*4, 4); i++)
                       rp += snprintf(rd+rp, sizeof(rd)-rp, " %08X", g32(sp + i*4));
                   fprintf(stderr, "%s\n", rd); }
                 /* Scan the stack for saved return addresses: any word that lands
@@ -3295,7 +3295,9 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
                  * back-chain -- finds the real caller chain to the 0xC708C708 vcall. */
                 char gb[1400]; int gp = snprintf(gb, sizeof gb, "      GUEST-STACK(scan):");
                 uint32_t last = 0;
-                for (int i = 0; i < 700 && gp < 1300; i++) {
+                /* Stop at the first unreadable word: past the top of a shallow
+                 * stack is the guard page of the next one (ppu_dump_readable). */
+                for (int i = 0; i < 700 && gp < 1300 && ppu_dump_readable(sp + i*4, 4); i++) {
                     uint32_t w = g32(sp + i*4);
                     if (w < 0x10000 || w >= ppu_code_hi()) continue;
                     uint32_t bg = 0;
