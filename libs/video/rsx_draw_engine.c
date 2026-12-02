@@ -1506,6 +1506,14 @@ static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
     if (!src) { *readable = 0; return 0; }
     u64 hash = 1469598103934665603ull;
     u32 i = 0;
+    /* Four independent chains: one alone waits on its own multiply, a word at a time. */
+    u64 lane[4] = { hash, hash ^ 1u, hash ^ 2u, hash ^ 3u };
+    for (; i + 32 <= span; i += 32) {
+        u64 w[4];
+        memcpy(w, src + i, sizeof w);
+        for (u32 k = 0; k < 4; k++) lane[k] = (lane[k] ^ w[k]) * 1099511628211ull;
+    }
+    for (u32 k = 0; k < 4; k++) hash = (hash ^ lane[k]) * 1099511628211ull;
     for (; i + 8 <= span; i += 8) {
         u64 word;
         memcpy(&word, src + i, sizeof(word));
