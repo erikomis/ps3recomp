@@ -3062,7 +3062,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     gcm_flip_request_ext(id, 1);
                     gcm_set_current_display_buffer(id);
                     s_flip_pending = 1;
-                    s_flip_request_count++;
+                    /* Not a second request: a title that prepares a flip then
+                     * asks for it with cellGcmSetFlipImmediate, which counts.
+                     * Counting both reported twice Deadpool's frame rate. */
                     continue;
                 }
                 if (subch == 7 && m == 0x0B00u) {
