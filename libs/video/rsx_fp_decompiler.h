@@ -163,6 +163,9 @@ int rsx_fp_collect_constants(
  * order are hashed; inline CONST payload bytes are skipped. Returns zero for
  * malformed input. */
 u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed);
+/* Mark which 16-byte slots of a `size`-byte program are inline constants. Its
+ * size, structural hash and texture units depend on the other slots alone. */
+void rsx_fp_constant_slots(const u8* ucode, u32 size, u8* is_constant);
 
 /* Hash the exact legacy HLSL literal spellings (%g) for a program while also
  * retaining structural identity. This is intended for aggregate diagnostics;

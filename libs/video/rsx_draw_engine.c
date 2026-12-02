@@ -406,6 +406,63 @@ static u64 eng_fnv1a(const void* data, u32 n, u64 hash)
     return hash;
 }
 
+/* A fragment program's size, texture units and structural hash, reused while
+ * its code is unchanged. They depend on the code slots only (the inline
+ * constants, which titles patch between draws, are skipped), so comparing
+ * those is the whole check. NULL: not a program this keeps. */
+#define ENG_FP_MEMO       256u
+#define ENG_FP_MEMO_BYTES 4096u
+typedef struct {
+    const u8* uc;
+    u32 size, units;
+    u64 hash;                 /* seeded with the FNV offset basis */
+    u8  is_constant[ENG_FP_MEMO_BYTES / 16u];
+    u8  copy[ENG_FP_MEMO_BYTES];
+} eng_fp_memo;
+static eng_fp_memo s_fp_memo[ENG_FP_MEMO];
+
+static const eng_fp_memo* eng_fp_analysis(const u8* uc, u32 max_bytes)
+{
+    if (!uc) return NULL;
+    const uintptr_t a = (uintptr_t)uc >> 4;
+    eng_fp_memo* m = &s_fp_memo[(a ^ (a >> 8)) % ENG_FP_MEMO];
+    if (m->uc == uc && m->size && m->size <= max_bytes) {
+        u32 off = 0;          /* in order: no further than the size scan reads */
+        while (off < m->size && (m->is_constant[off / 16u] ||
+                                 !memcmp(m->copy + off, uc + off, 16)))
+            off += 16;
+        if (off >= m->size) return m;
+    }
+    m->size = 0;
+    const u32 size = rsx_fp_program_size(uc, max_bytes);
+    if (!size || size > ENG_FP_MEMO_BYTES) return NULL;
+    memcpy(m->copy, uc, size);
+    m->uc = uc;
+    m->units = rsx_fp_texture_units(uc, size);
+    m->hash = rsx_fp_structural_hash(uc, size, 1469598103934665603ull);
+    rsx_fp_constant_slots(uc, size, m->is_constant);
+    m->size = size;
+    return m;
+}
+
+static u32 eng_fp_size(const u8* uc, u32 max_bytes)
+{
+    const eng_fp_memo* m = eng_fp_analysis(uc, max_bytes);
+    return m ? m->size : rsx_fp_program_size(uc, max_bytes);
+}
+
+static u32 eng_fp_units(const u8* uc, u32 size)
+{
+    const eng_fp_memo* m = eng_fp_analysis(uc, size);
+    return m ? m->units : rsx_fp_texture_units(uc, size);
+}
+
+static u64 eng_fp_hash(const u8* uc, u32 size)
+{
+    const eng_fp_memo* m = eng_fp_analysis(uc, size);
+    return m ? m->hash : rsx_fp_structural_hash(uc, size, 1469598103934665603ull);
+}
+
 /* eng_fnv1a(uc, bytes, seed) for a vertex program, reused while the bytes
  * are unchanged. A byte compare is far cheaper than the byte-serial hash. */
 static u64 eng_vp_hash(const u8* uc, u32 bytes, u64 seed)
@@ -2069,7 +2126,7 @@ static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
         /* in tiled main memory: as far as the size scan may look, detiled */
         const int fp_tiled = fp_uc && eng_tiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
         if (fp_tiled) fp_uc = eng_fetch_detiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
-        fp_size = fp_uc ? rsx_fp_program_size(fp_uc, ENG_FP_MAX_BYTES) : 0;
+        fp_size = fp_uc ? eng_fp_size(fp_uc, ENG_FP_MAX_BYTES) : 0;
         if (fp_size && !fp_tiled) fp_uc = eng_guest_ptr(NULL, fp_loc, fp_off, fp_size);
         if (!fp_uc) fp_size = 0;
     }
@@ -2264,7 +2321,7 @@ static u32 eng_user_clip_key(void)
 static u64 eng_fp_debug_hash(const u8* fp_uc, u32 fp_size)
 {
     return fp_uc && fp_size
-        ? rsx_fp_structural_hash(fp_uc, fp_size, 1469598103934665603ull) : 0;
+        ? eng_fp_hash(fp_uc, fp_size) : 0;
 }
 
 /* The depth-bounds test (SET_DEPTH_BOUNDS_TEST_ENABLE 0x0380, MIN 0x0384,
@@ -2377,7 +2434,7 @@ static void eng_depth_bounds_prepare(u32 zslot, const rsx_be_render_state* rs,
     if (!eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size)) return;
     /* A unit the program neither samples nor has declared as a cube or a
      * volume (rsx_fp_apply_depth_bounds reads it as a Texture2D). */
-    const u32 busy = rsx_fp_texture_units(fp_uc, fp_size) | eng_cube_mask() | eng_volume_mask();
+    const u32 busy = eng_fp_units(fp_uc, fp_size) | eng_cube_mask() | eng_volume_mask();
     int unit = -1;
     for (int u = RSX_BE_MAX_TEXTURES - 1; u >= 0 && unit < 0; u--)
         if (!((busy >> u) & 1u)) unit = u;
@@ -2441,7 +2498,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
 
     rsx_fp_shadow_desc shadow[RSX_DSP_NUM_TEXTURES] = {{0}};
     u32 shadow_mask = 0;
-    const u32 sampled_units = fixed ? 0 : rsx_fp_texture_units(fp_uc, fp_size);
+    const u32 sampled_units = fixed ? 0 : eng_fp_units(fp_uc, fp_size);
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
         if (!(sampled_units & (1u << u))) continue;
         rsx_dsp_texture t;
@@ -2451,11 +2508,12 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         if (shadow[u].enabled) shadow_mask |= 1u << u;
     }
     u8 gamma_masks[RSX_DSP_NUM_TEXTURES] = {0};
+    u8 any_gamma = 0, any_expand = 0;   /* no mask set: no unit either */
     if (!fixed) for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) {
         rsx_dsp_texture t; eng_get_texture(u, &t);
-        if (t.enabled) gamma_masks[u] = rsx_texture_gamma_mask(t.format, t.remap, t.filter, t.wrap);
+        if (t.enabled) any_gamma |= gamma_masks[u] = rsx_texture_gamma_mask(t.format, t.remap, t.filter, t.wrap);
     }
-    const u32 gamma_units = fixed ? 0 : rsx_fp_texture_gamma_units(fp_uc, fp_size, gamma_masks);
+    const u32 gamma_units = fixed || !any_gamma ? 0 : rsx_fp_texture_gamma_units(fp_uc, fp_size, gamma_masks);
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u)
         if (!(gamma_units & (1u << u))) gamma_masks[u] = 0;
     /* Texture sign expansion: SET_TEXTURE_ADDRESS's UNSIGNED_REMAP_BIASED
@@ -2464,9 +2522,9 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     u8 expand_masks[RSX_DSP_NUM_TEXTURES] = {0};
     if (!fixed) for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) {
         rsx_dsp_texture t; eng_get_texture(u, &t);
-        if (t.enabled) expand_masks[u] = rsx_texture_expand_mask(t.format, t.remap, t.filter, t.wrap);
+        if (t.enabled) any_expand |= expand_masks[u] = rsx_texture_expand_mask(t.format, t.remap, t.filter, t.wrap);
     }
-    const u32 expand_units = fixed ? 0 : rsx_fp_texture_expand_units(fp_uc, fp_size, expand_masks);
+    const u32 expand_units = fixed || !any_expand ? 0 : rsx_fp_texture_expand_units(fp_uc, fp_size, expand_masks);
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u)
         if (!(expand_units & (1u << u))) expand_masks[u] = 0;
 
@@ -2502,8 +2560,9 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     } else {
         key = eng_vp_hash(vp_uc, vp_instrs * 16u, key);
         if (vp_branch_bits_used) key = eng_fnv1a(&vp_branch_bits, sizeof vp_branch_bits, key);
-        key = rsx_fp_structural_hash(fp_uc, fp_size, key);
-        if (!key) return 0;
+        const u64 fp_key = eng_fp_hash(fp_uc, fp_size);
+        if (!fp_key) return 0;
+        key = eng_fnv1a(&fp_key, sizeof fp_key, key);
         const u32 fp_ctrl_key = fp_ctrl & 0x4Eu; /* colour width and fragment depth export */
         key = eng_fnv1a(&fp_ctrl_key, sizeof fp_ctrl_key, key);
         if (srgb_output) key = eng_fnv1a(&srgb_output, sizeof srgb_output, key);

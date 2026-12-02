@@ -237,6 +237,29 @@ u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
     return 0;
 }
 
+void rsx_fp_constant_slots(const u8* ucode, u32 size, u8* is_constant)
+{
+    memset(is_constant, 0, size / 16u);
+    /* The size and hash walk skips the slot after any constant operand; the
+     * texture-unit walk does not after a branch. Each marks what it skips: 1
+     * and 2, and a slot is a constant when both did. */
+    for (u32 walk = 1; walk <= 2; walk++)
+        for (u32 off = 0; off + 16 <= size;) {
+            const u32 w0 = rsx_fp_read_word(ucode + off);
+            const u32 w1 = rsx_fp_read_word(ucode + off + 4);
+            const u32 w2 = rsx_fp_read_word(ucode + off + 8);
+            const u32 w3 = rsx_fp_read_word(ucode + off + 12);
+            off += 16;
+            if (fp_instruction_has_constant(w1, w2, w3) &&
+                !(walk == 2 && (w2 & FP_BRANCH))) {
+                if (off + 16 <= size) is_constant[off / 16u] |= (u8)walk;
+                off += 16;
+            }
+            if (w0 & FP_END) break;
+        }
+    for (u32 i = 0; i < size / 16u; i++) is_constant[i] = is_constant[i] == 3u;
+}
+
 u64 rsx_fp_literal_source_hash(
     const u8* ucode, u32 max_bytes, u64 seed)
 {
