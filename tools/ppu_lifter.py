@@ -4675,13 +4675,22 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
             # Widening is safe for the cases that already worked: the walk stops
             # at the NEAREST definition of `cand`, so when one exists inside the
             # window the result is unchanged.
-            # Only definitions BEFORE the table load: `add r11, r0, r11` after
-            # `lwzx r0, r9, r11` reuses the base register for the case address,
-            # and is not the base's definition.
-            for w in reversed([x for x in win_cand if x.addr < lwzx.addr]):
+            # After the table load, only a TOC reload of the base counts: `add
+            # r11, r0, r11` after `lwzx r0, r9, r11` reuses the base register for
+            # the case address and is not the base's definition, but SN code also
+            # reloads the base there (`lwz r0,0(r9); lwz r9,d(r2); extsw r0,r0;
+            # add r0,r0,r9`; Deadpool's func_00F561EC, 373 entries). Skipping the
+            # reload kept 225 of its 335 targets; the others ran as indirect calls
+            # into the middle of the function and the title fell over. With the
+            # reload accepted, all 290 tables of that executable match the lifter
+            # before the spilled-base change.
+            for w in reversed(win_cand):
                 a = [x.strip() for x in w.operands.split(',')]
                 if not a or a[0] != cand or w.mnemonic.startswith(('st', 'lf')):
                     continue                    # not a GPR def: a store READS it; ppu_disasm names lfs/lfd's FPR target rN
+                if w.addr > lwzx.addr and not (w.mnemonic in ('lwz', 'ld') and len(a) == 2
+                                               and '(r2)' in a[1]):
+                    continue                    # a reuse of the register after the load
                 if w.mnemonic in ('lwz', 'ld') and len(a) == 2 and '(r2)' in a[1]:
                     disp = mem_disp(a[1]); r_base = cand
                     base_is_ld = (w.mnemonic == 'ld')
