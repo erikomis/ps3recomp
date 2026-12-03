@@ -1134,12 +1134,20 @@ static MTLCompileOptions* guest_compile_options(void)
 
 /* MSL source -> its `main0` function, or nil with the compiler's diagnostic
  * on stderr. */
-static id<MTLFunction> compile_guest_function(const char* msl, const char* what)
+static id<MTLFunction> compile_guest_function_src(NSString* src, const char* what)
 {
     NSError* err = nil;
     /* See guest_compile_options: the attribute is what preserveInvariance acts on.
      * Vertex outputs only: a fragment program reads [[position]] as an input. */
-    NSString* src = [NSString stringWithUTF8String:msl];
+    if (!src) return nil;
+    /* PS3RECOMP_METAL_COLD_SHADERS=1: a comment unique to this process at the
+     * end of every program, so Metal's own cache of compiled libraries (kept
+     * across runs) never hits: a run then pays what a program's first use
+     * on a new machine does. For measuring that, not for playing. */
+    static int cold = -1;
+    if (cold < 0) { const char* e = getenv("PS3RECOMP_METAL_COLD_SHADERS"); cold = e && *e && *e != '0'; }
+    if (cold) src = [src stringByAppendingFormat:@"\n// cold %d %llu\n", (int)getpid(),
+                                                 (unsigned long long)clock_gettime_nsec_np(CLOCK_UPTIME_RAW)];
     if ([src containsString:@"vertex main0_out main0"])
         src = [src stringByReplacingOccurrencesOfString:@"[[position]]"
                                              withString:@"[[position, invariant]]"];
@@ -1154,6 +1162,11 @@ static id<MTLFunction> compile_guest_function(const char* msl, const char* what)
     id<MTLFunction> fn = [lib newFunctionWithName:@"main0"];
     if (!fn) fprintf(stderr, "[RSX metal] %s: no main0 in the compiled MSL\n", what);
     return fn;
+}
+
+static id<MTLFunction> compile_guest_function(const char* msl, const char* what)
+{
+    return compile_guest_function_src([NSString stringWithUTF8String:msl], what);
 }
 
 /* The vertex program the draw would run: a slot in s_vp_cache, or -1 when
@@ -2609,10 +2622,81 @@ typedef struct {
 static EngPipeline s_eng_pipe[ENG_MAX_PIPES];
 static u32 s_eng_pipe_count;
 
+/* PS3RECOMP_METAL_ASYNC_PSO=1: a new pipeline's MSL libraries and pipeline
+ * state compile on a background queue, and its draws are skipped until they
+ * are made. Compiling on the thread that draws stops the frame: in Deadpool
+ * ten libraries took 4.5 s of it at one combat start, the longest 859 ms.
+ * Metal keeps a compiled library across processes, so this is the first use
+ * of a program on a machine; what it costs instead is an object missing for
+ * that long. A frame first waits a few milliseconds for it (see
+ * s_eng_async_waited_ms), which is enough for a program Metal already has.
+ * Off by default: a title that draws something once and relies on it (a
+ * render to texture made a single time) loses it on a program's first use.
+ * The translation to MSL stays on the drawing thread (s_msl and the
+ * translator are not thread-safe); only the Metal compiles move.
+ * Only the drawing thread writes s_eng_pipe: a worker hands its result over
+ * through s_eng_pipe_async, and eng_encode_draw takes it. */
+enum { ENG_PSO_SYNC = 0, ENG_PSO_PENDING = 1, ENG_PSO_DONE = 2, ENG_PSO_FAILED = 3 };
+typedef struct {
+    _Atomic int    state;
+    void* _Atomic  result;      /* +1 id<MTLRenderPipelineState>, from the worker */
+    double         t0;          /* when it was queued, for the log */
+    dispatch_group_t done;      /* left when the worker has set state */
+} EngPipeAsync;
+static EngPipeAsync s_eng_pipe_async[ENG_MAX_PIPES];
+/* Bumped by eng_shutdown, so a compile that finishes after it is dropped
+ * rather than handed to a slot a new pipeline now holds. */
+static _Atomic u32 s_eng_async_gen;
+static _Atomic u32 s_eng_async_pending;
+static u32 s_eng_async_skipped;
+/* How long a frame may wait for pipelines still compiling before their draws
+ * are left out (PS3RECOMP_METAL_ASYNC_PSO_WAIT_MS, default 12). A program
+ * Metal has compiled before is made within it, so only a first use loses
+ * draws -- and a pass drawn once (a texture rendered at a level's start) is
+ * not lost every run. Reset at each guest flip. */
+static double s_eng_async_waited_ms;
+
+static double eng_async_wait_budget_ms(void)
+{
+    static double b = -1.0;
+    if (b < 0.0) {
+        const char* e = getenv("PS3RECOMP_METAL_ASYNC_PSO_WAIT_MS");
+        b = (e && *e) ? atof(e) : 12.0;
+        if (b < 0.0) b = 0.0;
+    }
+    return b;
+}
+
+static int eng_async_pso(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("PS3RECOMP_METAL_ASYNC_PSO");
+        on = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return on;
+}
+
+static double eng_now_ms(void)
+{
+    return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6;
+}
+
+/* A function being compiled: `fn` is set inside `group`, and read only by a
+ * block that runs after the group has finished. */
+@interface EngFnFuture : NSObject {
+@public
+    dispatch_group_t group;
+    id<MTLFunction>  fn;
+}
+@end
+@implementation EngFnFuture
+@end
+
 /* Compiled MSL functions, keyed on the HLSL the decompilers emitted: one
  * program is translated and compiled once however many pipeline variants
- * reference it. */
-typedef struct { u64 hash; id<MTLFunction> fn; } EngFunc;
+ * reference it. With PS3RECOMP_METAL_ASYNC_PSO `fut` holds it instead. */
+typedef struct { u64 hash; id<MTLFunction> fn; EngFnFuture* fut; } EngFunc;
 static EngFunc s_eng_func[ENG_MAX_FUNCS];
 static u32 s_eng_func_count;
 
@@ -3214,11 +3298,19 @@ static void eng_shutdown(void* user)
     (void)user;
     eng_pt_stop();   /* joins the present thread before anything it uses goes */
     for (u32 i = 0; i < s_eng_obj_count; i++) s_eng_obj[i] = nil;
+    atomic_fetch_add(&s_eng_async_gen, 1u);   /* compiles still running drop their result */
     for (u32 i = 0; i < s_eng_pipe_count; i++) {
         s_eng_pipe[i].pso = nil;
         s_eng_pipe[i].ds = nil;
+        atomic_store(&s_eng_pipe_async[i].state, ENG_PSO_SYNC);
+        s_eng_pipe_async[i].done = nil;
+        void* r = atomic_exchange(&s_eng_pipe_async[i].result, NULL);
+        if (r) CFRelease(r);
     }
-    for (u32 i = 0; i < s_eng_func_count; i++) s_eng_func[i].fn = nil;
+    for (u32 i = 0; i < s_eng_func_count; i++) {
+        s_eng_func[i].fn = nil;
+        s_eng_func[i].fut = nil;   /* a running block keeps its own reference */
+    }
     for (u32 i = 0; i < s_eng_samp_count; i++) s_eng_samp[i].samp = nil;
     s_eng_obj_count = s_eng_obj_free_count = 0;
     memset(s_eng_obj_retired, 0, sizeof s_eng_obj_retired);
@@ -3544,15 +3636,30 @@ static u32 eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fmt)
 
 /* ---- pipelines ----------------------------------------------------------- */
 
-static id<MTLFunction> eng_function(const char* hlsl, int stage,
-                                    const char* what)
+static dispatch_queue_t eng_compile_queue(void)
 {
+    return dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+}
+
+/* The program's function: made now into *fn, or, with
+ * PS3RECOMP_METAL_ASYNC_PSO, being made into *fut. 0 when it cannot be:
+ * the translation to MSL failed, or the cache is full. */
+static int eng_function(const char* hlsl, int stage, const char* what,
+                        id<MTLFunction>* fn_out, EngFnFuture** fut_out)
+{
+    *fn_out = nil;
+    *fut_out = nil;
     const u64 hash = fnv1a64(hlsl, (u32)strlen(hlsl), 1469598103934665603ull);
     for (u32 i = 0; i < s_eng_func_count; i++)
-        if (s_eng_func[i].hash == hash) return s_eng_func[i].fn;
-    if (s_eng_func_count >= ENG_MAX_FUNCS) return nil;
+        if (s_eng_func[i].hash == hash) {
+            *fn_out = s_eng_func[i].fn;
+            *fut_out = s_eng_func[i].fut;
+            return *fn_out || *fut_out;
+        }
+    if (s_eng_func_count >= ENG_MAX_FUNCS) return 0;
 
     id<MTLFunction> fn = nil;
+    EngFnFuture* fut = nil;
     char name[64];
     snprintf(name, sizeof name, "%s_%016llx.hlsl", what, (unsigned long long)hash);
     dump_shader(name, hlsl);
@@ -3563,12 +3670,29 @@ static id<MTLFunction> eng_function(const char* hlsl, int stage,
         snprintf(name, sizeof name, "%s_%016llx.msl", what, (unsigned long long)hash);
         dump_shader(name, s_msl);
         snprintf(name, sizeof name, "%s %016llx", what, (unsigned long long)hash);
-        fn = compile_guest_function(s_msl, name);
+        if (eng_async_pso()) {
+            /* s_msl is reused by the next translation: the block takes a copy. */
+            NSString* src = [NSString stringWithUTF8String:s_msl];
+            NSString* label = [NSString stringWithUTF8String:name];
+            fut = [EngFnFuture new];
+            fut->group = dispatch_group_create();
+            EngFnFuture* f = fut;
+            dispatch_group_async(fut->group, eng_compile_queue(), ^{
+                @autoreleasepool {
+                    f->fn = compile_guest_function_src(src, [label UTF8String]);
+                }
+            });
+        } else {
+            fn = compile_guest_function(s_msl, name);
+        }
     }
     s_eng_func[s_eng_func_count].hash = hash;
     s_eng_func[s_eng_func_count].fn   = fn;
+    s_eng_func[s_eng_func_count].fut  = fut;
     s_eng_func_count++;
-    return fn;
+    *fn_out = fn;
+    *fut_out = fut;
+    return fn || fut;
 }
 
 static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hlsl,
@@ -3582,10 +3706,10 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
     if (!rt_count) rt_count = 1;
     if (rt_count > RSX_BE_MAX_COLOR_TARGETS) rt_count = RSX_BE_MAX_COLOR_TARGETS;
     if (s_eng_pipe_count >= ENG_MAX_PIPES) return 0;
-    id<MTLFunction> vs = eng_function(vs_hlsl, RSX_SHADER_STAGE_VERTEX, "vp");
-    if (!vs) return 0;
-    id<MTLFunction> fs = eng_function(ps_hlsl, RSX_SHADER_STAGE_FRAGMENT, "fp");
-    if (!fs) return 0;
+    id<MTLFunction> vs = nil, fs = nil;
+    EngFnFuture *vs_fut = nil, *fs_fut = nil;
+    if (!eng_function(vs_hlsl, RSX_SHADER_STAGE_VERTEX, "vp", &vs, &vs_fut)) return 0;
+    if (!eng_function(ps_hlsl, RSX_SHADER_STAGE_FRAGMENT, "fp", &fs, &fs_fut)) return 0;
 
     /* Attribute index is the layout SLOT, not the guest's ATTRn number.
      * glslang numbers an HLSL input struct's members in DECLARATION order --
@@ -3658,15 +3782,6 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
         }
     }
 
-    NSError* err = nil;
-    id<MTLRenderPipelineState> pso =
-        [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
-    if (!pso) {
-        fprintf(stderr, "[rsx engine/metal] pipeline state failed: %s\n",
-                [[err localizedDescription] UTF8String]);
-        return 0;
-    }
-
     /* Depth and stencil are pipeline state in D3D12 and an encoder object in
      * Metal, so the engine's render state splits here rather than upstream. */
     MTLDepthStencilDescriptor* dd = [MTLDepthStencilDescriptor new];
@@ -3699,6 +3814,67 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
     id<MTLDepthStencilState> ds = [s_dev newDepthStencilStateWithDescriptor:dd];
     if (!ds) return 0;
 
+    id<MTLRenderPipelineState> pso = nil;
+    if (vs_fut || fs_fut) {
+        /* Nothing below can fail: the slot is taken, and the worker hands its
+         * result to it (see s_eng_pipe_async). */
+        const u32 pslot = s_eng_pipe_count;
+        EngPipeAsync* a = &s_eng_pipe_async[pslot];
+        void* stale = atomic_exchange(&a->result, NULL);
+        if (stale) CFRelease(stale);
+        a->t0 = eng_now_ms();
+        atomic_store_explicit(&a->state, ENG_PSO_PENDING, memory_order_release);
+        atomic_fetch_add(&s_eng_async_pending, 1u);
+        const u32 gen = atomic_load(&s_eng_async_gen);
+        dispatch_group_t done = dispatch_group_create();
+        dispatch_group_enter(done);
+        a->done = done;
+        dispatch_queue_t q = eng_compile_queue();
+        /* A function made now has no future: an empty group is already done. */
+        dispatch_group_t vg = vs_fut ? vs_fut->group : dispatch_group_create();
+        dispatch_group_t fg = fs_fut ? fs_fut->group : dispatch_group_create();
+        dispatch_group_notify(vg, q, ^{
+            dispatch_group_notify(fg, q, ^{
+                @autoreleasepool {
+                    id<MTLFunction> v = vs ? vs : vs_fut->fn;
+                    id<MTLFunction> f = fs ? fs : fs_fut->fn;
+                    id<MTLRenderPipelineState> made = nil;
+                    if (v && f) {
+                        pd.vertexFunction   = v;
+                        pd.fragmentFunction = f;
+                        NSError* e = nil;
+                        made = [s_dev newRenderPipelineStateWithDescriptor:pd error:&e];
+                        if (!made)
+                            fprintf(stderr, "[rsx engine/metal] pipeline state failed: %s\n",
+                                    [[e localizedDescription] UTF8String]);
+                    }
+                    /* An engine shut down meanwhile may have given the slot to
+                     * another pipeline: drop the result. */
+                    if (atomic_load(&s_eng_async_gen) == gen) {
+                        if (made) {
+                            atomic_store(&a->result, (__bridge_retained void*)made);
+                            atomic_store_explicit(&a->state, ENG_PSO_DONE, memory_order_release);
+                        } else {
+                            atomic_store_explicit(&a->state, ENG_PSO_FAILED, memory_order_release);
+                        }
+                    }
+                    atomic_fetch_sub(&s_eng_async_pending, 1u);
+                    dispatch_group_leave(done);
+                }
+            });
+        });
+    } else {
+        NSError* err = nil;
+        pso = [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        if (!pso) {
+            fprintf(stderr, "[rsx engine/metal] pipeline state failed: %s\n",
+                    [[err localizedDescription] UTF8String]);
+            return 0;
+        }
+        atomic_store_explicit(&s_eng_pipe_async[s_eng_pipe_count].state, ENG_PSO_SYNC,
+                              memory_order_relaxed);
+    }
+
     const u32 slot = s_eng_pipe_count++;
     s_eng_pipe[slot].pso = pso;
     s_eng_pipe[slot].ds  = ds;
@@ -3723,6 +3899,12 @@ static void eng_pipeline_release(void* user, u32 pipeline)
     if (pipeline && pipeline <= s_eng_pipe_count) {
         s_eng_pipe[pipeline - 1].pso = nil;
         s_eng_pipe[pipeline - 1].ds  = nil;
+        /* A compile still running finds FAILED set and its result unclaimed;
+         * eng_shutdown's generation bump is what drops it. */
+        EngPipeAsync* a = &s_eng_pipe_async[pipeline - 1];
+        atomic_store(&a->state, ENG_PSO_FAILED);
+        void* r = atomic_exchange(&a->result, NULL);
+        if (r) CFRelease(r);
     }
 }
 
@@ -3974,8 +4156,38 @@ static void eng_encode_draw(id<MTLRenderCommandEncoder> enc, const EngRecord* r,
                             id<MTLBuffer> stage)
 {
     if (!r->pipeline || r->pipeline > s_eng_pipe_count) { s_eng_encoding_failed = 1; return; }
-    const EngPipeline* p = &s_eng_pipe[r->pipeline - 1];
-    if (!p->pso) { s_eng_encoding_failed = 1; return; }
+    EngPipeline* p = &s_eng_pipe[r->pipeline - 1];
+    if (!p->pso) {
+        /* PS3RECOMP_METAL_ASYNC_PSO: still compiling, so this draw is left
+         * out (not an encoding failure, which would stick); made, so take it. */
+        EngPipeAsync* a = &s_eng_pipe_async[r->pipeline - 1];
+        int st = atomic_load_explicit(&a->state, memory_order_acquire);
+        const double budget = eng_async_wait_budget_ms() - s_eng_async_waited_ms;
+        if (st == ENG_PSO_PENDING && a->done && budget > 0.0) {
+            const double w0 = eng_now_ms();
+            dispatch_group_wait(a->done, dispatch_time(DISPATCH_TIME_NOW,
+                                                       (int64_t)(budget * 1e6)));
+            s_eng_async_waited_ms += eng_now_ms() - w0;
+            st = atomic_load_explicit(&a->state, memory_order_acquire);
+        }
+        if (st == ENG_PSO_PENDING) { s_eng_async_skipped++; return; }
+        /* Made and failed: dropped for good, as a pipeline that fails to
+         * compile on this thread drops its draws. */
+        if (st == ENG_PSO_FAILED) return;
+        if (st == ENG_PSO_DONE) {
+            void* made = atomic_exchange(&a->result, NULL);
+            if (made) p->pso = (__bridge_transfer id<MTLRenderPipelineState>)made;
+            atomic_store(&a->state, ENG_PSO_SYNC);
+            a->done = nil;
+            static u32 said;
+            if (PS3_LOG_FIRST(said, 64))
+                fprintf(stderr, "[rsx engine/metal] pipeline %u made in the background in"
+                                " %.0f ms (%u draws left out so far, %u still compiling)\n",
+                        r->pipeline, eng_now_ms() - a->t0, s_eng_async_skipped,
+                        atomic_load(&s_eng_async_pending));
+        }
+        if (!p->pso) { s_eng_encoding_failed = 1; return; }
+    }
     [enc setRenderPipelineState:p->pso];
     [enc setDepthStencilState:p->ds];
     [enc setCullMode:p->cull];
@@ -5083,6 +5295,7 @@ static void eng_present(void* user, u32 surface)
     /* The draw engine presents once per guest flip: count it for the
      * PS3RECOMP_METAL_FPS "guest" figure (and the launcher's title). */
     rsx_metal_backend_note_guest_frame();
+    s_eng_async_waited_ms = 0.0;   /* PS3RECOMP_METAL_ASYNC_PSO: a new frame's wait */
     id<MTLTexture> src = eng_obj(surface);
     if (!src) { eng_encode_and_commit(nil); return; }
     if (s_pt) {
