@@ -1318,6 +1318,116 @@ static void gcm_store(u32 d, const u8* src, u32 n)
     spu_lockline_unlock();
 }
 
+/* ---- ZPASS reports counted on the GPU (PS3RECOMP_METAL_OCCLUSION=1) -------
+ * A backend that can count samples registers these (rsx_metal_backend.m).
+ * Draws made while ZPASS_PIXEL_COUNT_ENABLE is on each get a slot there; a
+ * GET_REPORT is the slots since the last CLEAR_REPORT_VALUE, and its value is
+ * written once the GPU has run them. Until then the report and any NV0039
+ * copy of it keep their old value word (the previous frame's count for the
+ * same query) and get their timestamp at once. Without a backend, or for a
+ * query whose draws the backend did not record, the report says "visible"
+ * (0xFFFF) as before. All of it runs on the FIFO thread. */
+typedef struct gcm_occlusion_ops {
+    int  (*enabled)(void);
+    void (*counting)(int on);
+    u64  (*cursor)(void);
+    int  (*sum)(u64 from, u64 to, u32* out);   /* 1 final, 0 unknown, -1 pending */
+    void (*wait)(u64 to);                        /* until slots below `to` are final */
+} gcm_occlusion_ops;
+static const gcm_occlusion_ops* s_occl;
+void cellGcm_set_occlusion_ops(const gcm_occlusion_ops* ops) { s_occl = ops; }
+
+#define GCM_VIS_QUEUE 4096u
+typedef struct {
+    u64 from, to;        /* slot range */
+    u32 dest;            /* report index (local) or the report's EA (main) */
+    u32 main_mem;
+    u32 nfix;
+    u32 fix[6];          /* EAs of NV0039 copies' value words */
+} gcm_vis_pend;
+static gcm_vis_pend s_vis_q[GCM_VIS_QUEUE];
+static u32 s_vis_head, s_vis_tail;          /* sequence numbers, head = oldest */
+static u32* s_vis_seq_of;                    /* local index -> 1 + seq of its pending report */
+static int s_zp_on;                          /* ZPASS_PIXEL_COUNT_ENABLE */
+static u64 s_zp_from;                        /* slot cursor at the last ZPASS clear */
+static u32 s_zp_begins;                      /* guest draws counted since then */
+static u64 s_vis_stat_final, s_vis_stat_unknown, s_vis_stat_zero, s_vis_stat_empty, s_vis_stat_enables;
+
+static int gcm_vis_active(void)
+{
+    static int on = -1;
+    if (on == 1) return 1;
+    if (!s_occl || !rsx_draw_engine_enabled() || !s_occl->enabled()) return 0;
+    if (!s_vis_seq_of) s_vis_seq_of = (u32*)calloc(CELL_GCM_MAX_REPORT_COUNT, sizeof(u32));
+    on = s_vis_seq_of ? 1 : 0;
+    if (on) { s_occl->counting(s_zp_on); s_zp_from = s_occl->cursor(); }
+    return on;
+}
+
+static void gcm_vis_put_value(u32 ea, u32 val)
+{
+    const u8 b[4] = { (u8)(val >> 24), (u8)(val >> 16), (u8)(val >> 8), (u8)val };
+    gcm_store(ea, b, 4u);
+}
+
+static void gcm_vis_finish(gcm_vis_pend* e, u32 seq, u32 val)
+{
+    if (e->main_mem) gcm_vis_put_value(e->dest + 8u, val);
+    else if (s_vis_seq_of[e->dest] == seq + 1u) {
+        s_report_data[e->dest].value = val;
+        s_vis_seq_of[e->dest] = 0;
+    }
+    for (u32 k = 0; k < e->nfix; k++) gcm_vis_put_value(e->fix[k], val);
+}
+
+/* Write every report the GPU has finished, oldest first. */
+static void gcm_vis_poll(void)
+{
+    while (s_vis_head != s_vis_tail) {
+        gcm_vis_pend* e = &s_vis_q[s_vis_head % GCM_VIS_QUEUE];
+        u32 val = 0;
+        const int r = s_occl->sum(e->from, e->to, &val);
+        if (r < 0) break;
+        if (r == 0) { val = 0xFFFFu; s_vis_stat_unknown++; }
+        else { s_vis_stat_final++; if (!val) s_vis_stat_zero++; }
+        gcm_vis_finish(e, s_vis_head, val);
+        s_vis_head++;
+    }
+}
+
+/* GET_REPORT type 1 with counting live. 1 when the value is taken care of
+ * (queued, or 0 for a query that drew nothing), 0 to report "visible". */
+static int gcm_vis_report(u32 dest, int main_mem)
+{
+    const u64 to = s_occl->cursor();
+    if (to == s_zp_from) {
+        if (s_zp_begins) return 0;               /* draws the backend did not record */
+        if (main_mem) gcm_vis_put_value(dest + 8u, 0u);
+        else { s_report_data[dest].value = 0u; s_vis_seq_of[dest] = 0; }
+        s_vis_stat_empty++;
+        return 1;
+    }
+    if (s_vis_tail - s_vis_head >= GCM_VIS_QUEUE) {   /* the GPU fell far behind */
+        gcm_vis_finish(&s_vis_q[s_vis_head % GCM_VIS_QUEUE], s_vis_head, 0xFFFFu);
+        s_vis_head++;
+    }
+    gcm_vis_pend* e = &s_vis_q[s_vis_tail % GCM_VIS_QUEUE];
+    memset(e, 0, sizeof *e);
+    e->from = s_zp_from; e->to = to; e->dest = dest; e->main_mem = (u32)main_mem;
+    if (!main_mem) s_vis_seq_of[dest] = s_vis_tail + 1u;
+    s_vis_tail++;
+    return 1;
+}
+
+/* The pending report a local report index is waiting on, or NULL. */
+static gcm_vis_pend* gcm_vis_pending_at(u32 idx)
+{
+    if (!s_vis_seq_of || !s_vis_seq_of[idx]) return NULL;
+    const u32 seq = s_vis_seq_of[idx] - 1u;
+    if ((u32)(seq - s_vis_head) >= (u32)(s_vis_tail - s_vis_head)) return NULL;
+    return &s_vis_q[seq % GCM_VIS_QUEUE];
+}
+
 static void gcm_row_copy(u32 d, u32 s, u32 n)
 {
     extern u8* vm_base;
@@ -1407,6 +1517,19 @@ static void nv0039_copy(void)
         const int dst_local = s_nv0039.out_dma != 0xFEED0001u && s_nv0039.out_dma != 0xBAD68000u;
         const u32 dst = cellGcmResolveLocated(dst_local, s_nv0039.off_out);
         if (!dst) return;
+        if (s_vis_head != s_vis_tail) {
+            /* The RSX runs this copy after the queries before it, so what is
+             * recorded is submitted and their counts waited for. Copied before
+             * the GPU had them, the reports gave the title an older count, at
+             * times another object's: Deadpool culled walls in plain sight
+             * (13 of 46 captures on one route, 0 with the wait). One submit
+             * and wait a frame where the title copies its results in a block.
+             * GCM_ZPASS_SYNC=0 copies at once and fills the count in later. */
+            static int sync = -1;
+            if (sync < 0) { const char* e = getenv("GCM_ZPASS_SYNC"); sync = !(e && *e == '0'); }
+            if (sync) { rsx_draw_engine_flush(); s_occl->wait(s_occl->cursor()); }
+            gcm_vis_poll();
+        }
         for (u32 y = 0; y < lines; y++)
             for (u32 x = 0; x + 16u <= len; x += 16u) {
                 const u32 idx = (s_nv0039.off_in + y * pin + x) / 16u;
@@ -1414,7 +1537,17 @@ static void nv0039_copy(void)
                 u8 r[16] = {0};                  /* big-endian: u64 timer, u32 value, u32 zero */
                 for (u32 k = 0; k < 8; k++) r[k] = (u8)(s_report_data[idx].timestamp >> (56u - 8u * k));
                 for (u32 k = 0; k < 4; k++) r[8 + k] = (u8)(s_report_data[idx].value >> (24u - 8u * k));
-                gcm_store(dst + y * pout + x, r, 16u);
+                const u32 d = dst + y * pout + x;
+                gcm_vis_pend* p = gcm_vis_pending_at(idx);
+                if (p && p->nfix < sizeof p->fix / sizeof p->fix[0]) {
+                    /* Counted on the GPU but not finished: the timestamp now,
+                     * the count into this copy when it is. */
+                    p->fix[p->nfix++] = d + 8u;
+                    gcm_store(d, r, 8u);
+                    gcm_store(d + 12u, r + 12, 4u);
+                } else {
+                    gcm_store(d, r, 16u);
+                }
             }
         return;
     }
@@ -2486,14 +2619,27 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u3
      * publication (gcm_ref_publish below) instead of letting a
      * later fence in the same batch overwrite it. */
     if (m == 0x50) gcm_ref_push_at(g_rsx_last_reference, s_fifo_getoff);
-    /* NV4097_GET_REPORT: (type << 24) | offset into the report
-     * area. Sample counts are not measured, so a ZPASS query
-     * reports "visible" -- the conservative answer; reading 0
-     * tells the title every queried object is occluded. */
+    /* NV4097_GET_REPORT: (type << 24) | offset into the report area. A
+     * ZPASS query (type 1) is counted on the GPU when a backend can
+     * (gcm_vis_*, PS3RECOMP_METAL_OCCLUSION); otherwise it reports "visible"
+     * -- the conservative answer; reading 0 tells the title every queried
+     * object is occluded. */
     if (m == 0x1A8) s_report_dma = v;
+    /* NV4097_SET_ZPASS_PIXEL_COUNT_ENABLE, NV4097_CLEAR_REPORT_VALUE (1 =
+     * ZPASS) and the draws (SET_BEGIN_END) in between, for the count. */
+    if (m == 0x17CC || m == 0x17C8 || (m == 0x1808 && v && s_zp_on)) {
+        /* Tracked whether or not counting is live yet: a title may enable
+         * ZPASS once, before the backend is up. */
+        const int live = gcm_vis_active();
+        if (m == 0x17CC) { s_zp_on = v != 0; s_vis_stat_enables++; if (live) s_occl->counting(s_zp_on); }
+        else if (m == 0x17C8) { if (v == 1u) { s_zp_from = live ? s_occl->cursor() : 0; s_zp_begins = 0; } }
+        else s_zp_begins++;
+        if (live && s_vis_head != s_vis_tail) gcm_vis_poll();
+    }
     if (m == 0x1800) {
         const u32 off = v & 0xFFFFFFu, idx = off / 16u;
-        const u32 val = (v >> 24) == 1u ? 0xFFFFu : 0u;
+        const int zpass = (v >> 24) == 1u;
+        u32 val = zpass ? 0xFFFFu : 0u;
         const u64 ts = gcm_report_timestamp();
         const int main_mem = s_report_dma == 0xFEED0001u || s_report_dma == 0xBAD68000u;
         { static int rn = 0; if (PS3_LOG_FIRST(rn, 6)) printf("[GET_REPORT] type=%u off=0x%X dma=0x%08X%c", v >> 24, off, s_report_dma, 10); }
@@ -2508,12 +2654,26 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u3
             if (rea) {
                 vm_write32(rea, (u32)(ts >> 32));
                 vm_write32(rea + 4u, (u32)ts);
-                vm_write32(rea + 8u, val);
+                if (!(zpass && gcm_vis_active() && gcm_vis_report(rea, 1)))
+                    vm_write32(rea + 8u, val);
                 vm_write32(rea + 12u, 0u);
             } else { static int un = 0; if (PS3_LOG_FIRST(un, 4)) printf("[GET_REPORT] main-memory offset 0x%X is not IO-mapped%c", off, 10); }
         } else if (idx < CELL_GCM_MAX_REPORT_COUNT) {
             s_report_data[idx].timestamp = ts;
-            s_report_data[idx].value = val;
+            if (!(zpass && gcm_vis_active() && gcm_vis_report(idx, 0))) {
+                s_report_data[idx].value = val;
+                if (s_vis_seq_of) s_vis_seq_of[idx] = 0;
+            }
+        }
+        if (zpass && s_vis_seq_of) {
+            if (s_vis_head != s_vis_tail) gcm_vis_poll();
+            static u32 n_rep;
+            if ((++n_rep & 0x3FFFu) == 0)
+                fprintf(stderr, "[GET_REPORT] %u ZPASS reports: %llu counted (%llu of them 0), %llu with no draw, %llu unknown -> visible, %u waiting; ZPASS %s, %llu enable writes, %llu slots%c",
+                        n_rep, (unsigned long long)s_vis_stat_final, (unsigned long long)s_vis_stat_zero,
+                        (unsigned long long)s_vis_stat_empty, (unsigned long long)s_vis_stat_unknown,
+                        s_vis_tail - s_vis_head, s_zp_on ? "on" : "off",
+                        (unsigned long long)s_vis_stat_enables, (unsigned long long)s_occl->cursor(), 10);
         }
     }
 }

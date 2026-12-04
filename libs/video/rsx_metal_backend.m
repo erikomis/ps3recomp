@@ -2618,6 +2618,7 @@ typedef struct {
     MTLCullMode cull;
     MTLWinding  winding;
     MTLDepthClipMode clip;      /* rs->depth_clamp: encoder state, set per draw */
+    u32 dbg_depth;              /* test | write << 1 | func << 4 | stencil << 20, for logs */
 } EngPipeline;
 static EngPipeline s_eng_pipe[ENG_MAX_PIPES];
 static u32 s_eng_pipe_count;
@@ -2741,7 +2742,108 @@ typedef struct {
     /* Polygon offset in Metal's terms (setDepthBias:slopeScale:clamp:),
      * dynamic encoder state like the stencil reference. */
     float depth_bias, depth_slope;
+    /* Occlusion counting: 1 + the visibility slot this draw's passing samples
+     * are counted into, 0 for a draw outside a ZPASS query. */
+    u32   vis_slot1;
 } EngRecord;
+
+/* ---- occlusion counts (PS3RECOMP_METAL_OCCLUSION=1) -----------------------
+ * NV4097_GET_REPORT type 1 (ZPASS) is the number of samples that passed depth
+ * and stencil while ZPASS_PIXEL_COUNT_ENABLE was on. Without a count the
+ * report said "visible" for everything; Deadpool sizes its lens flares by the
+ * count, so every light shone at full size through walls and off screen.
+ *
+ * Every draw recorded while counting is on gets a slot of its own in a ring of
+ * 64-bit visibility results (one slot per draw, so it does not matter which
+ * pass or command buffer it lands in). A slot holds ENG_VIS_UNKNOWN until its
+ * draw is encoded, when the CPU zeroes it and the GPU adds the samples
+ * (MTLVisibilityResultTypeAccumulate). A draw left out -- a pipeline still
+ * compiling, a pass that could not be built -- keeps UNKNOWN, and a report
+ * that contains one is "visible", as before. cellGcmSys turns slot ranges into
+ * report values once s_vis_done passes them (rsx_metal_vis_sum). */
+/* 64 KB: Metal ignores visibility offsets past a device limit (256 KB on
+ * this M-series Mac, 64 KB on older GPUs), and a count aimed past it is lost
+ * -- which read as "everything occluded" once the ring had gone round. */
+#define ENG_VIS_SLOTS   8192u
+#define ENG_VIS_UNKNOWN 0xFFFFFFFFFFFFFFFFull
+static int s_vis_on = -1;
+static id<MTLBuffer> s_vis_buf;
+static volatile u64* s_vis_val;
+static int s_vis_counting;       /* ZPASS_PIXEL_COUNT_ENABLE (FIFO thread)     */
+static u64 s_vis_next;           /* slots handed out so far (FIFO thread)      */
+static _Atomic u64 s_vis_done;   /* every slot below this has its final value  */
+static u32 s_vis_enc_slot1;      /* the mode the open encoder counts into      */
+static u64 s_vis_log_lo = ~0ull, s_vis_log_hi;   /* PS3RECOMP_METAL_OCCLUSION_LOG */
+
+int rsx_metal_vis_enabled(void)
+{
+    if (s_vis_on < 0) {
+        const char* e = getenv("PS3RECOMP_METAL_OCCLUSION");
+        s_vis_on = (e && *e && *e != '0') ? 1 : 0;
+        if (s_vis_on) {
+            if (@available(macOS 26.0, *)) {} else s_vis_on = 0;
+        }
+    }
+    if (s_vis_on == 1 && !s_vis_buf) {
+        if (!s_dev) return 0;
+        s_vis_buf = [s_dev newBufferWithLength:ENG_VIS_SLOTS * 8u
+                                       options:MTLResourceStorageModeShared];
+        if (!s_vis_buf) { s_vis_on = 0; return 0; }
+        s_vis_val = (volatile u64*)[s_vis_buf contents];
+        for (u32 k = 0; k < ENG_VIS_SLOTS; k++) s_vis_val[k] = ENG_VIS_UNKNOWN;
+        fprintf(stderr, "[rsx engine/metal] occlusion queries counted on the GPU\n");
+    }
+    return s_vis_on == 1;
+}
+
+void rsx_metal_vis_counting(int on) { s_vis_counting = on; }
+u64  rsx_metal_vis_cursor(void)     { return s_vis_next; }
+
+/* The samples counted by slots [from, to): 1 and *out when they are final, 0
+ * when one of them is unknown (or was overwritten by the ring), -1 when the
+ * GPU has not finished them yet. */
+int rsx_metal_vis_sum(u64 from, u64 to, u32* out)
+{
+    if (to > atomic_load_explicit(&s_vis_done, memory_order_acquire)) return -1;
+    if (s_vis_next - from > ENG_VIS_SLOTS / 2u) return 0;
+    u64 sum = 0;
+    for (u64 s = from; s < to; s++) {
+        const u64 v = s_vis_val[s % ENG_VIS_SLOTS];
+        if (v == ENG_VIS_UNKNOWN) return 0;
+        sum += v;
+    }
+    if (s_vis_log_lo != ~0ull && to + 256u >= s_vis_log_lo && from <= s_vis_log_hi + 16u)
+        fprintf(stderr, "[occl sum] slots %llu..%llu (ring %llu) = %llu\n", (unsigned long long)from,
+                (unsigned long long)to, (unsigned long long)(from % ENG_VIS_SLOTS), (unsigned long long)sum);
+    *out = sum > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)sum;
+    return 1;
+}
+
+/* Until the slots below `to` are final (their command buffer's completion
+ * handler has run), at most 200 ms. */
+void rsx_metal_vis_wait(u64 to)
+{
+    for (int i = 0; i < 4000 && atomic_load_explicit(&s_vis_done, memory_order_acquire) < to; i++)
+        usleep(50);
+}
+
+/* cellGcmSys.c's side of the counts; same layout as its gcm_occlusion_ops. */
+typedef struct {
+    int  (*enabled)(void);
+    void (*counting)(int on);
+    u64  (*cursor)(void);
+    int  (*sum)(u64 from, u64 to, u32* out);
+    void (*wait)(u64 to);
+} eng_occlusion_ops;
+extern void cellGcm_set_occlusion_ops(const eng_occlusion_ops* ops);
+__attribute__((constructor)) static void eng_vis_register(void)
+{
+    static const eng_occlusion_ops ops = {
+        rsx_metal_vis_enabled, rsx_metal_vis_counting, rsx_metal_vis_cursor, rsx_metal_vis_sum,
+        rsx_metal_vis_wait
+    };
+    cellGcm_set_occlusion_ops(&ops);
+}
 
 static EngRecord s_eng_rec[ENG_MAX_RECORDS];
 static u32 s_eng_rec_count;
@@ -3878,6 +3980,8 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
     const u32 slot = s_eng_pipe_count++;
     s_eng_pipe[slot].pso = pso;
     s_eng_pipe[slot].ds  = ds;
+    s_eng_pipe[slot].dbg_depth = (rs->depth_test ? 1u : 0u) | (rs->depth_write ? 2u : 0u) |
+                                 ((rs->depth_func & 0xFFFFu) << 4) | (rs->stencil_enable ? 1u << 20 : 0u);
     /* CULL_FACE FRONT=0x0404 BACK=0x0405 FRONT_AND_BACK=0x0408 (front here,
      * as in the D3D12 engine); FRONT_FACE CW=0x0900 CCW=0x0901. */
     s_eng_pipe[slot].cull = MTLCullModeNone;
@@ -4086,6 +4190,13 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices,
     r->vertex_count = vertex_count;
     r->ib_off       = ib_off;
     r->index_count  = indices ? index_count : 0;
+    r->vis_slot1    = 0;
+    if (s_vis_counting && s_vis_buf) {
+        const u32 k = (u32)(s_vis_next % ENG_VIS_SLOTS);
+        s_vis_val[k] = ENG_VIS_UNKNOWN;
+        r->vis_slot1 = k + 1u;
+        s_vis_next++;
+    }
 }
 
 static void eng_clear_color(void* user, u32 surface, const float rgba[4])
@@ -4151,6 +4262,27 @@ static void eng_clear_depth_stencil_rect(void* user, u32 depth, u32 flags,
 }
 
 /* ---- replay -------------------------------------------------------------- */
+
+/* PS3RECOMP_METAL_OCCLUSION_LOG=<skip>: describe 200 counted draws after the
+ * first <skip>, and their counts when they are summed. */
+static void eng_vis_log_draw(const EngRecord* r, const EngPipeline* p)
+{
+    static long skip = -2; static u32 logged;
+    if (skip == -2) { const char* e = getenv("PS3RECOMP_METAL_OCCLUSION_LOG"); skip = e ? atol(e) : -1; }
+    if (skip < 0) return;
+    if (skip > 0) { skip--; return; }
+    if (logged >= 200) return;
+    logged++;
+    id<MTLTexture> z = eng_obj(r->depth);
+    id<MTLTexture> c = r->nrt ? eng_obj(r->rt[0]) : nil;
+    fprintf(stderr, "[occl draw] slot %u pipe %u depthstate 0x%X cull %d nrt %u rt0 %u(%ux%u) z %u(%ux%u) vp %.0f,%.0f %.0fx%.0f sc %u,%u %ux%u verts %u idx %u topo %d\n",
+            r->vis_slot1 - 1u, r->pipeline, p->dbg_depth, (int)p->cull, r->nrt, r->nrt ? r->rt[0] : 0,
+            c ? (u32)[c width] : 0, c ? (u32)[c height] : 0, r->depth,
+            z ? (u32)[z width] : 0, z ? (u32)[z height] : 0, r->vp[0], r->vp[1], r->vp[2], r->vp[3],
+            r->sc[0], r->sc[1], r->sc[2], r->sc[3], r->vertex_count, r->index_count, (int)r->topology);
+    if (s_vis_log_lo == ~0ull) s_vis_log_lo = s_vis_next;   /* approximate: slots near here */
+    s_vis_log_hi = s_vis_next;
+}
 
 static void eng_encode_draw(id<MTLRenderCommandEncoder> enc, const EngRecord* r,
                             id<MTLBuffer> stage)
@@ -4220,6 +4352,17 @@ static void eng_encode_draw(id<MTLRenderCommandEncoder> enc, const EngRecord* r,
      * strip's shared vertices from being fetched and uploaded per triangle.
      * Only a rebuilt triangle list is ever indexed; points and lines arrive as
      * the guest issued them. */
+    if (s_vis_buf && (r->vis_slot1 || s_vis_enc_slot1)) {
+        if (r->vis_slot1) {
+            s_vis_val[r->vis_slot1 - 1u] = 0;
+            eng_vis_log_draw(r, p);
+            [enc setVisibilityResultMode:MTLVisibilityResultModeCounting
+                                  offset:(NSUInteger)(r->vis_slot1 - 1u) * 8u];
+        } else {
+            [enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+        }
+        s_vis_enc_slot1 = r->vis_slot1;
+    }
     if (r->index_count)
         [enc drawIndexedPrimitives:r->topology
                         indexCount:r->index_count
@@ -4388,7 +4531,39 @@ static int eng_record_is_rect_clear(const EngRecord* r)
  * targets the following draw does not share becomes a pass of its own, which
  * is what keeps a mid-frame clear ordered against the draws around it. */
 static u32 s_ft_passes, s_ft_resolves, s_ft_copies;   /* PS3_FTRACE: per command buffer */
+static void eng_encode_records_into(id<MTLCommandBuffer> cb, id<MTLBuffer> stage);
+
+/* Every record is encoded here, so every slot handed out so far is final once
+ * this command buffer completes; one that failed leaves its slots unknown. */
 static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+{
+    static u64 first;   /* slots before this were in an earlier buffer */
+    eng_encode_records_into(cb, stage);
+    if (!s_vis_buf) return;
+    const u64 from = first, through = s_vis_next;
+    first = through;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (s_vis_log_lo != ~0ull) {
+            static u32 said;
+            if (through > from && said++ < 40) {
+                u64 nz = 0, unk = 0, mx = 0;
+                for (u64 s = from; s < through; s++) {
+                    const u64 v = s_vis_val[s % ENG_VIS_SLOTS];
+                    if (v == ENG_VIS_UNKNOWN) unk++; else if (v) { nz++; if (v > mx) mx = v; }
+                }
+                fprintf(stderr, "[occl cb] slots %llu..%llu status %d: %llu nonzero (max %llu), %llu unknown\n",
+                        (unsigned long long)from, (unsigned long long)through, (int)[done status],
+                        (unsigned long long)nz, (unsigned long long)mx, (unsigned long long)unk);
+            }
+        }
+        if ([done status] != MTLCommandBufferStatusCompleted && through - from <= ENG_VIS_SLOTS)
+            for (u64 s = from; s < through; s++) s_vis_val[s % ENG_VIS_SLOTS] = ENG_VIS_UNKNOWN;
+        u64 cur = atomic_load(&s_vis_done);
+        while (cur < through && !atomic_compare_exchange_weak(&s_vis_done, &cur, through)) {}
+    }];
+}
+
+static void eng_encode_records_into(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
 {
     u32 i = 0;
     s_ft_passes = s_ft_resolves = s_ft_copies = 0;
@@ -4590,8 +4765,14 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
             rp.renderTargetWidth  = [zbuf width];
             rp.renderTargetHeight = [zbuf height];
         }
+        if (s_vis_buf) {
+            rp.visibilityResultBuffer = s_vis_buf;
+            if (@available(macOS 26.0, *))
+                rp.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+        }
 
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        s_vis_enc_slot1 = 0;   /* a new encoder starts with counting off */
         /* A draw's pipeline declares as many colour attachments as its record
          * named, so a pass that could not bind them all takes its clears and
          * skips those draws rather than encoding a mismatch. */
