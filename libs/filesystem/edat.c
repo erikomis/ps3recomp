@@ -694,7 +694,33 @@ const char* edat_resolve(const char* host_path, char* buf, size_t cap)
         const char* e = getenv("PS3_EDAT");
         enabled = (e && e[0] == '0') ? 0 : 1;
     }
-    if (!enabled || !host_path || !edat_is_npd(host_path)) return host_path;
+    if (!host_path) return host_path;
+
+    /* PS3_FS_OVERLAY=<dir>: a file at <dir>/<path under USRDIR, without
+     * ".edat"> is opened in place of the game's own -- for an EDAT, in place
+     * of its decrypted copy. For mods (a translated Coalesced.int, re-voiced
+     * dialogue packages) kept outside the game folder and the cache. Every
+     * open goes through here, EDAT or not. Off unless set. */
+    {
+        static const char* overlay = (const char*)-1;
+        if (overlay == (const char*)-1) {
+            overlay = getenv("PS3_FS_OVERLAY");
+            if (overlay && !*overlay) overlay = NULL;
+        }
+        const char* rel = overlay ? strstr(host_path, "/USRDIR/") : NULL;
+        if (rel) {
+            rel += 8;
+            const size_t n = strlen(rel);
+            const size_t keep = (n > 5 && !strcmp(rel + n - 5, ".edat")) ? n - 5 : n;
+            struct stat os;
+            if ((size_t)snprintf(buf, cap, "%s/%.*s", overlay, (int)keep, rel) < cap &&
+                stat(buf, &os) == 0 && (os.st_mode & S_IFMT) == S_IFREG) {
+                fprintf(stderr, "[fs] overlay %s\n", buf);
+                return buf;
+            }
+        }
+    }
+    if (!enabled || !edat_is_npd(host_path)) return host_path;
 
     /* PS3_EDAT_CACHE=<dir>: keep the decrypted copies under <dir>, mirroring
      * the source path, instead of beside each EDAT. The game folder is often a
