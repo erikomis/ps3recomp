@@ -359,6 +359,12 @@ static void decode_src(u32 w, int abs_bit, Src* s)
     s->swz[4] = '\0';
 }
 
+/* PS3_RES_SCALE: see rsx_fp_set_wpos_scale. 1 leaves every program exactly
+ * what it was. */
+static float s_fp_wpos_scale = 1.0f;
+void  rsx_fp_set_wpos_scale(float scale) { s_fp_wpos_scale = (scale > 0.0f) ? scale : 1.0f; }
+float rsx_fp_wpos_scale(void) { return s_fp_wpos_scale; }
+
 /* HLSL expression for the interpolated input selected by OPDEST.INPUT_SRC.
  * The backend's passthrough VS forwards COL0/COL1/FOG/TEXCOORD0..7; WPOS maps
  * to SV_POSITION (screen-space — an approximation of the RSX window coord). */
@@ -537,8 +543,16 @@ static void fp_shadow_helper(Out* p, u32 unit, u32 cube_mask,
             "    float2 size = float2(width, height);\n", tex);
         out_puts(p, text);
     }
-    out_puts(p, d->unnormalized ? "    float2 uv = coordinate.xy / size;\n" :
-                                     "    float2 uv = coordinate.xy;\n");
+    /* PS3_RES_SCALE: a comparison map is a depth target, which the engine
+     * makes the guest's size times the scale, while unnormalised coordinates
+     * count the guest's texels: take them to the map's own texels first. */
+    if (d->unnormalized && s_fp_wpos_scale != 1.0f) {
+        snprintf(text, sizeof text, "    float2 uv = coordinate.xy * %.9g / size;\n",
+                 (double)s_fp_wpos_scale);
+        out_puts(p, text);
+    } else
+        out_puts(p, d->unnormalized ? "    float2 uv = coordinate.xy / size;\n" :
+                                         "    float2 uv = coordinate.xy;\n");
     if (!d->linear) {
         snprintf(text, sizeof text,
             "    float depth = %s.SampleLevel(rsx_samp[%u], uv, 0.0).r;\n"
@@ -1331,7 +1345,23 @@ static int rsx_fp_decompile_internal(
      * The draw engine passes the window height in fp_alpha.y when the origin is
      * BOTTOM (0 otherwise) and a pixel-center bias in fp_alpha.z (-0.5 for INTEGER
      * centers, 0 for HALF). A backend that leaves both 0 gets the host position. */
-    if (strstr(o.p, "_rsx_wpos("))
+    /* PS3_RES_SCALE: SV_POSITION counts the scaled target's pixels; WPOS is
+     * the guest's window coordinate, so x and y are divided back first, and
+     * the origin and the pixel-centre bias (both in the guest's pixels) apply
+     * to that. At a scale of 1 the macro is the text it always was. */
+    if (strstr(o.p, "_rsx_wpos(") && s_fp_wpos_scale != 1.0f) {
+        char wpos[320];
+        const double k = 1.0 / (double)s_fp_wpos_scale;
+        if (buffered)
+            snprintf(wpos, sizeof wpos,
+                "#define _rsx_wpos(p) float4((p).x * %.9g + fp_alpha.z, "
+                "(fp_alpha.y != 0.0 ? fp_alpha.y - (p).y * %.9g : (p).y * %.9g) + fp_alpha.z, (p).z, (p).w)\n",
+                k, k, k);
+        else
+            snprintf(wpos, sizeof wpos,
+                "#define _rsx_wpos(p) float4((p).x * %.9g, (p).y * %.9g, (p).z, (p).w)\n", k, k);
+        out_puts(&p, wpos);
+    } else if (strstr(o.p, "_rsx_wpos("))
         out_puts(&p, buffered
             ? "#define _rsx_wpos(p) float4((p).x + fp_alpha.z, "
               "(fp_alpha.y != 0.0 ? fp_alpha.y - (p).y : (p).y) + fp_alpha.z, (p).z, (p).w)\n"

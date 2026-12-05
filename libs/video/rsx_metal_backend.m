@@ -53,7 +53,16 @@
 #  import <AppKit/AppKit.h>
 #endif
 
+/* PS3_DOWNSCALE (supersampling): the headers only; the framework is opened at
+ * run time (eng_lanczos), so the executable does not link against it. */
+#if !TARGET_OS_IPHONE && __has_include(<MetalPerformanceShaders/MetalPerformanceShaders.h>)
+#  import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#  define ENG_HAVE_MPS 1
+#endif
+
 #include <pthread.h>
+#include <math.h>
+#include <strings.h>
 #include "metal_frame_rate.h"
 #include <stdatomic.h>
 #include <dlfcn.h>
@@ -102,6 +111,64 @@ static volatile u32        s_win_px_w, s_win_px_h;
 static int                 s_ready;
 static u32                 s_width  = 1280;
 static u32                 s_height = 720;
+
+/* PS3_RES_SCALE=1|1.5|2|2.5|3|4 (or 720p, 1080p, 1440p, 4k, auto): internal
+ * resolution, draw engine only, read once at init. Every colour and depth
+ * target the engine creates (and the depth copies and colour copies made
+ * from them, and the views of them) is `scale` times the guest's size;
+ * viewports, scissors and rectangle clears scale with them and fragment
+ * programs divide WPOS back (rsx_fp_set_wpos_scale), so the game never sees
+ * a difference. What the guest reads back (eng_readback, eng_depth_readback:
+ * the surface and zeta write-backs to guest memory, the main-memory targets
+ * the game reads pixel by pixel) is point-sampled down to its own size, the
+ * pixel under each guest pixel's centre, so packed values stay exact; a
+ * depth target read as A8R8G8B8 or DEPTH16 (eng_depth_as_color) is converted
+ * at the guest's size the same way. Guest textures are untouched. The window
+ * shows the scaled picture fitted to its own pixels (reduced with a Lanczos
+ * filter when it is larger: PS3_DOWNSCALE); the headless target is the
+ * scaled size; PS3RECOMP_METAL_FRAME_DUMP is averaged back down to the
+ * guest's size. 1 (unset) is the old path exactly. Ported from the Afro
+ * Samurai / PES toolkits. */
+static float s_res_scale = 1.0f;
+static u32 res_px(u32 v)
+{
+    return s_res_scale == 1.0f ? v : (u32)floorf((float)v * s_res_scale + 0.5f);
+}
+/* PS3_RES_SCALE=auto: the largest quarter step whose picture still fits the
+ * w x h pixels it is shown in (the guest's gw x gh, aspect kept), 1..4. A
+ * screen that is an exact multiple of 720p gets the picture 1:1 (1440p: 2,
+ * 1080p: 1.5, 4K: 3, 5K: 4), with no resampling on the way to the screen; any
+ * other is scaled up a little at present instead of down, since a Lanczos
+ * reduction by a fraction like 1.25 is visibly softer than either. */
+static float rsx_res_scale_for(double w, double h, double gw, double gh)
+{
+    if (!(w > 0.0 && h > 0.0 && gw > 0.0 && gh > 0.0)) return 1.0f;
+    double k = fmin(w / gw, h / gh);
+    k = floor(k * 4.0 + 1e-6) / 4.0;
+    return (float)fmax(1.0, fmin(4.0, k));
+}
+static float res_scale_from(const char* e)
+{
+    if (!e || !*e) return 1.0f;
+    if (!strcasecmp(e, "auto")) return 0.0f;   /* resolved by res_scale_auto */
+    double v = 0.0;
+    if (!strcasecmp(e, "720p") || !strcasecmp(e, "native")) v = 1.0;
+    else if (!strcasecmp(e, "1080p")) v = 1.5;
+    else if (!strcasecmp(e, "1440p")) v = 2.0;
+    else if (!strcasecmp(e, "4k") || !strcasecmp(e, "2160p")) v = 3.0;
+    else {
+        char* end = NULL;
+        v = strtod(e, &end);
+        if (end && (*end == 'x' || *end == 'X')) end++;
+        if (!end || *end) v = 0.0;
+    }
+    if (!(v >= 1.0 && v <= 4.0)) {
+        fprintf(stderr, "[RSX metal] PS3_RES_SCALE=%s: expected 1..4 (1, 1.5, 2, 3), "
+                        "720p/1080p/1440p/4k or auto; native\n", e);
+        return 1.0f;
+    }
+    return (float)(floor(v * 4.0 + 0.5) / 4.0);   /* quarter steps */
+}
 
 /* Host-surface mode (PS3RECOMP_HOST_SURFACES, see rsx_host_surface.h): no
  * window and no NSApplication in this process; frames go into IOSurfaces a
@@ -565,8 +632,8 @@ static int create_depth(void)
 {
     MTLTextureDescriptor* td =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTL_DEPTH_FORMAT
-                                                           width:s_width
-                                                          height:s_height
+                                                           width:res_px(s_width)    /* PS3_RES_SCALE */
+                                                          height:res_px(s_height)
                                                        mipmapped:NO];
     td.usage       = MTLTextureUsageRenderTarget;
     td.storageMode = MTLStorageModePrivate;
@@ -580,8 +647,8 @@ static int create_offscreen(void)
 {
     MTLTextureDescriptor* td =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                           width:s_width
-                                                          height:s_height
+                                                           width:res_px(s_width)    /* PS3_RES_SCALE */
+                                                          height:res_px(s_height)
                                                        mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     s_offscreen = [s_dev newTextureWithDescriptor:td];
@@ -957,6 +1024,60 @@ static int create_window(const char* title)
         result = create_window_impl(t ? [t UTF8String] : NULL);
     });
     return result;
+}
+
+/* PS3_RES_SCALE=auto: the pixels the picture will be shown in, worked out the
+ * way create_window_impl will size the window on the main screen -- the whole
+ * screen when it starts in fullscreen (PS3RECOMP_FULLSCREEN, or a handed-over
+ * PS3RECOMP_WINDOW_STATE that was), otherwise the window's content
+ * (the handed-over frame, PS3RECOMP_METAL_WINDOW or the guest's size, no
+ * larger than the screen's visible area) -- in the screen's backing pixels.
+ * Fixed for the session: a window resized later keeps the scale it started
+ * with. Main thread. */
+static float res_scale_auto_impl(void)
+{
+    NSScreen* scr = [NSScreen mainScreen];
+    if (!scr) return 1.0f;
+    const CGFloat b = scr.backingScaleFactor > 0 ? scr.backingScaleFactor : 1.0;
+    double wx, wy, fw = 0, fh = 0;
+    int was_fullscreen = 0;
+    const char* handed = getenv("PS3RECOMP_WINDOW_STATE");
+    const int have_handed = handed && sscanf(handed, "%lf,%lf,%lf,%lf,%d", &wx, &wy, &fw, &fh, &was_fullscreen) == 5 &&
+                            fw >= 64 && fh >= 64;
+    const char* fs = getenv("PS3RECOMP_FULLSCREEN");
+    const int whole = have_handed ? was_fullscreen : (fs && fs[0] && fs[0] != '0');
+    CGFloat w, h;
+    if (whole) {
+        w = scr.frame.size.width; h = scr.frame.size.height;
+    } else {
+        w = (CGFloat)s_width; h = (CGFloat)s_height;
+        unsigned ww = 0, wh = 0;
+        const char* ws = getenv("PS3RECOMP_METAL_WINDOW");
+        if (ws && sscanf(ws, "%ux%u", &ww, &wh) == 2 && ww >= 160 && wh >= 90 && ww <= 16384 && wh <= 16384) { w = ww; h = wh; }
+        if (have_handed) {
+            const NSRect c = [NSWindow contentRectForFrameRect:NSMakeRect(wx, wy, fw, fh)
+                                                     styleMask:NSWindowStyleMaskTitled];
+            w = c.size.width; h = c.size.height;
+        }
+        const NSRect vis = [NSWindow contentRectForFrameRect:[scr visibleFrame]
+                                                   styleMask:NSWindowStyleMaskTitled];
+        const CGFloat k = fmin(1.0, fmin(vis.size.width / w, vis.size.height / h));
+        if (k < 1.0) { w = floor(w * k); h = floor(h * k); }
+    }
+    const double pw = (double)(w * b), ph = (double)(h * b);
+    const float k = rsx_res_scale_for(pw, ph, (double)s_width, (double)s_height);
+    /* The name is its own string: a launcher finds "PS3_RES_SCALE=auto" in
+     * the executable to know this build has it. */
+    fprintf(stderr, "[RSX metal] %s: %s (%.0fx%.0f pixels) -> %.2f\n", "PS3_RES_SCALE=auto",
+            whole ? "fullscreen" : "window", pw, ph, k);
+    return k;
+}
+static float res_scale_auto(void)
+{
+    if ([NSThread isMainThread]) return res_scale_auto_impl();
+    __block float k = 1.0f;
+    dispatch_sync(dispatch_get_main_queue(), ^{ k = res_scale_auto_impl(); });
+    return k;
 }
 #endif
 
@@ -2553,6 +2674,9 @@ static u32 s_eng_obj_count;
 static u32 s_eng_obj_free[ENG_MAX_OBJECTS];
 static u32 s_eng_obj_free_count;
 static u8 s_eng_obj_retired[ENG_MAX_OBJECTS];
+/* PS3_RES_SCALE: the object is res_px() of the size the engine knows it by
+ * (a target, a copy of one, a view of one): readbacks sample it down. */
+static u8 s_eng_obj_scaled[ENG_MAX_OBJECTS];
 
 typedef struct {
     id<MTLRenderPipelineState> pso;
@@ -2640,6 +2764,9 @@ static id<MTLRenderPipelineState> s_eng_depth_pso;
 /* depth_as_color's passes: [0] A8R8G8B8 bytes into RGBA8, [1] DEPTH16 into R16. */
 static id<MTLRenderPipelineState> s_eng_depth_color_pso[2];
 static int                        s_eng_depth_color_failed;
+/* PS3_RES_SCALE: the same two from a scaled depth target (kEngDepthColorScaledMSL). */
+static id<MTLRenderPipelineState> s_eng_depth_color_scaled_pso[2];
+static int                        s_eng_depth_color_scaled_failed;
 static id<MTLSamplerState>        s_eng_point_sampler;
 static id<MTLSamplerState>        s_eng_linear_sampler;   /* FXAA's taps */
 /* Rectangle clears (eng_encode_clear_rect): a colour pipeline per target
@@ -2914,6 +3041,45 @@ static const char* kEngDepthColorMSL =
 "    return float4(float(eng_depth_round(src.read(uint2(i.pos.xy)), 16u)) / 65535.0, 0.0, 0.0, 1.0);\n"
 "}\n";
 
+/* PS3_RES_SCALE: the same two conversions from a depth target k times the
+ * size of the texture they fill (which stays the guest's size: its bytes are
+ * guest memory's layout, packed depth bits that must not be filtered). Each
+ * texel reads the depth under its centre, the pixel eng_res_downsample
+ * picks. A library of its own, built only at a scale other than 1. */
+static const char* kEngDepthColorScaledMSL =
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct AOut { float4 pos [[position]]; };\n"
+"vertex AOut eng_depth_color_scaled_vs(uint vid [[vertex_id]]) {\n"
+"    float2 p = float2((vid << 1) & 2, vid & 2);\n"
+"    AOut o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+"    return o;\n"
+"}\n"
+"static uint eng_depth_round(float d, uint bits) {\n"
+"    if (d >= 1.0) return (1u << bits) - 1u;\n"
+"    if (!(d > 0.0)) return 0u;\n"
+"    const uint b = as_type<uint>(d);\n"
+"    const uint e = (b >> 23) & 0xFFu;\n"
+"    const ulong m = (ulong)((b & 0x7FFFFFu) | (e ? 0x800000u : 0u));\n"
+"    const uint s = 150u - max(e, 1u);\n"
+"    return s < 64u ? (uint)(((m << bits) - m + (1ul << (s - 1u))) >> s) : 0u;\n"
+"}\n"
+"static float eng_depth_under(depth2d<float> src, float2 pos, float k) {\n"
+"    const uint2 lim = uint2(src.get_width() - 1, src.get_height() - 1);\n"
+"    return src.read(min(uint2((floor(pos) + 0.5) * k), lim));\n"
+"}\n"
+"fragment float4 eng_depth_argb_scaled_fs(AOut i [[stage_in]],\n"
+"                                         depth2d<float> src [[texture(0)]],\n"
+"                                         constant float& k [[buffer(0)]]) {\n"
+"    const uint v = eng_depth_round(eng_depth_under(src, i.pos.xy, k), 24u);\n"
+"    return float4(float((v >> 8) & 0xFFu), float(v & 0xFFu), 0.0, float(v >> 16)) / 255.0;\n"
+"}\n"
+"fragment float4 eng_depth_d16_scaled_fs(AOut i [[stage_in]],\n"
+"                                        depth2d<float> src [[texture(0)]],\n"
+"                                        constant float& k [[buffer(0)]]) {\n"
+"    return float4(float(eng_depth_round(eng_depth_under(src, i.pos.xy, k), 16u)) / 65535.0, 0.0, 0.0, 1.0);\n"
+"}\n";
+
 static u32 eng_obj_add(id<MTLTexture> t)
 {
     if (!t) return 0;
@@ -2925,12 +3091,78 @@ static u32 eng_obj_add(id<MTLTexture> t)
         slot = s_eng_obj_count++;
     }
     s_eng_obj[slot] = t;
+    s_eng_obj_scaled[slot] = 0;
     return slot + 1;
 }
 
 static id<MTLTexture> eng_obj(u32 handle)
 {
     return (handle && handle <= s_eng_obj_count) ? s_eng_obj[handle - 1] : nil;
+}
+
+static int eng_obj_is_scaled(u32 handle)
+{
+    return handle && handle <= s_eng_obj_count && s_eng_obj_scaled[handle - 1];
+}
+
+/* eng_obj_add for an object at res_px() of the engine's size. */
+static u32 eng_obj_add_scaled(id<MTLTexture> t, int scaled)
+{
+    const u32 h = eng_obj_add(t);
+    if (h) s_eng_obj_scaled[h - 1] = (u8)(scaled && s_res_scale != 1.0f);
+    return h;
+}
+
+/* Bytes per pixel of the formats a target or a readback can have; 0 for any
+ * other (a compressed one). */
+static u32 eng_target_bpp(MTLPixelFormat f)
+{
+    switch (f) {
+    case MTLPixelFormatR8Unorm:                                    return 1;
+    case MTLPixelFormatRG8Unorm: case MTLPixelFormatR16Unorm:      return 2;
+    case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Float:
+    case MTLPixelFormatR32Float:                                   return 4;
+    case MTLPixelFormatRGBA16Float:                                return 8;
+    case MTLPixelFormatRGBA32Float:                                return 16;
+    default:                                                       return 0;
+    }
+}
+
+/* The guest's bytes of a w x h image, nearest-neighbour up to sw x sh, for
+ * a target created at the scaled size. NULL if it cannot. */
+static u8* eng_res_upsample(const void* src, u32 row_bytes, u32 bpp, u32 w, u32 h, u32 sw, u32 sh)
+{
+    if (!bpp || bpp > 16 || row_bytes < w * bpp) return NULL;
+    u8* up = (u8*)malloc((size_t)sw * sh * bpp);
+    if (!up) return NULL;
+    for (u32 y = 0; y < sh; y++) {
+        u32 gy = (u32)((float)y / s_res_scale); if (gy >= h) gy = h - 1;
+        const u8* srow = (const u8*)src + (size_t)gy * row_bytes;
+        u8* drow = up + (size_t)y * sw * bpp;
+        for (u32 x = 0; x < sw; x++) {
+            u32 gx = (u32)((float)x / s_res_scale); if (gx >= w) gx = w - 1;
+            memcpy(drow + (size_t)x * bpp, srow + (size_t)gx * bpp, bpp);
+        }
+    }
+    return up;
+}
+
+/* A guest rectangle of a scaled image: the pixel under each guest pixel's
+ * centre (no filtering -- depth and packed values must stay exact).
+ * `big` holds the scaled rectangle res_px(x).. res_px(x + w), sw wide. */
+static void eng_res_downsample(const u8* big, u32 sw, u32 shh, u32 bpp, u32 w, u32 h,
+                               void* out, u32 out_pitch)
+{
+    for (u32 row = 0; row < h; row++) {
+        u32 r = (u32)(((float)row + 0.5f) * s_res_scale); if (r >= shh) r = shh - 1;
+        const u8* srow = big + (size_t)r * sw * bpp;
+        u8* drow = (u8*)out + (size_t)row * out_pitch;
+        for (u32 col = 0; col < w; col++) {
+            u32 c = (u32)(((float)col + 0.5f) * s_res_scale); if (c >= sw) c = sw - 1;
+            memcpy(drow + (size_t)col * bpp, srow + (size_t)c * bpp, bpp);
+        }
+    }
 }
 
 /* Recorded commands resolve numeric handles during encoding. Do not recycle
@@ -3108,6 +3340,7 @@ static void eng_shutdown(void* user)
     for (u32 i = 0; i < s_eng_samp_count; i++) s_eng_samp[i].samp = nil;
     s_eng_obj_count = s_eng_obj_free_count = 0;
     memset(s_eng_obj_retired, 0, sizeof s_eng_obj_retired);
+    memset(s_eng_obj_scaled, 0, sizeof s_eng_obj_scaled);
     s_eng_pipe_count = s_eng_func_count = s_eng_samp_count = s_eng_view_count = 0;
     s_eng_rec_count = 0;
     s_eng_stage_buf = nil; s_eng_stage = NULL;
@@ -3120,6 +3353,8 @@ static void eng_shutdown(void* user)
     s_eng_depth_pso = nil;
     s_eng_depth_color_pso[0] = s_eng_depth_color_pso[1] = nil;
     s_eng_depth_color_failed = 0;
+    s_eng_depth_color_scaled_pso[0] = s_eng_depth_color_scaled_pso[1] = nil;
+    s_eng_depth_color_scaled_failed = 0;
     for (u32 k = 0; k < s_eng_clear_pso_count; k++) s_eng_clear_pso[k].pso = nil;
     s_eng_clear_pso_count = 0;
     for (u32 k = 0; k < 4; k++) s_eng_clear_ds[k] = nil;
@@ -3232,9 +3467,10 @@ static u32 eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 h,
 {
     (void)user;
     if (!s_dev || !w || !h) return 0;
+    const u32 sw = res_px(w), sh = res_px(h);   /* PS3_RES_SCALE */
     MTLTextureDescriptor* td =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:eng_pixel_format(fmt)
-                                                           width:w height:h
+                                                           width:sw height:sh
                                                        mipmapped:NO];
     /* PixelFormatView because a unit sampling this target wears its own
      * TEXTURE_CONTROL1 crossbar as a view swizzle. */
@@ -3242,10 +3478,20 @@ static u32 eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 h,
                MTLTextureUsagePixelFormatView;
     id<MTLTexture> t = [s_dev newTextureWithDescriptor:td];
     if (!t) return 0;
-    if (seed && seed_row_bytes)
+    if (seed && seed_row_bytes && sw == w && sh == h) {
         [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0
                withBytes:seed bytesPerRow:seed_row_bytes];
-    return eng_obj_add(t);
+    } else if (seed && seed_row_bytes) {
+        /* The guest's bytes, each pixel over the block that stands for it. */
+        const u32 bpp = eng_target_bpp(eng_pixel_format(fmt));
+        u8* up = eng_res_upsample(seed, seed_row_bytes, bpp, w, h, sw, sh);
+        if (up) {
+            [t replaceRegion:MTLRegionMake2D(0, 0, sw, sh) mipmapLevel:0
+                   withBytes:up bytesPerRow:(NSUInteger)sw * bpp];
+            free(up);
+        }
+    }
+    return eng_obj_add_scaled(t, 1);
 }
 
 static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
@@ -3268,7 +3514,7 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
                                  swizzle:MTLTextureSwizzleChannelsMake(
                                              swizzle_sel(sel[1]), swizzle_sel(sel[2]),
                                              swizzle_sel(sel[3]), swizzle_sel(sel[0]))];
-    const u32 handle = eng_obj_add(v);
+    const u32 handle = eng_obj_add_scaled(v, eng_obj_is_scaled(surface));   /* PS3_RES_SCALE */
     if (!handle) return 0;
     s_eng_view[s_eng_view_count].surface = surface;
     s_eng_view[s_eng_view_count].remap   = remap;
@@ -3291,7 +3537,8 @@ static u32 eng_color_snapshot(void* user, u32 surface)
                          width:[src width] height:[src height] mipmapped:NO];
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
-    const u32 copy = eng_obj_add([s_dev newTextureWithDescriptor:td]);
+    /* PS3_RES_SCALE: the source's own size, so scaled when it is. */
+    const u32 copy = eng_obj_add_scaled([s_dev newTextureWithDescriptor:td], eng_obj_is_scaled(surface));
     if (!copy) { s_eng_dropped++; return 0; }
     EngRecord* r = &s_eng_rec[s_eng_rec_count++];
     memset(r, 0, sizeof *r);
@@ -3307,21 +3554,21 @@ static u32 eng_depth_target_create(void* user, u32 w, u32 h)
     if (!s_dev || !w || !h) return 0;
     MTLTextureDescriptor* td =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTL_DEPTH_FORMAT
-                                                           width:w height:h
+                                                           width:res_px(w) height:res_px(h)   /* PS3_RES_SCALE */
                                                        mipmapped:NO];
     /* ShaderRead as well as RenderTarget: depth-as-texture resolves through a
      * pass that samples this as a depth2d, so it cannot be write-only. */
     td.usage       = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     td.storageMode = MTLStorageModePrivate;
-    return eng_obj_add([s_dev newTextureWithDescriptor:td]);
+    return eng_obj_add_scaled([s_dev newTextureWithDescriptor:td], 1);
 }
 
 /* The sampleable copy of a depth target. The copy is a record in the stream,
  * not an immediate blit, because it has to observe the depth the passes
  * recorded so far actually wrote. */
-static u32 eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
+/* In the target's own pixels; the copy is scaled when the target is. */
+static u32 eng_depth_snapshot_px(u32 depth, u32 w, u32 h)
 {
-    (void)user;
     if (!eng_obj(depth) || !s_eng_helper_lib) return 0;
     if (s_eng_rec_count >= ENG_MAX_RECORDS) { s_eng_dropped++; return 0; }
     if (!s_eng_depth_pso) {
@@ -3342,7 +3589,7 @@ static u32 eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
                                                            width:w height:h
                                                        mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    const u32 dst = eng_obj_add([s_dev newTextureWithDescriptor:td]);
+    const u32 dst = eng_obj_add_scaled([s_dev newTextureWithDescriptor:td], eng_obj_is_scaled(depth));
     if (!dst) return 0;
 
     EngRecord* r = &s_eng_rec[s_eng_rec_count++];
@@ -3353,12 +3600,47 @@ static u32 eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
     return dst;
 }
 
+/* The engine's size of a depth target. */
+static u32 eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
+{
+    (void)user;
+    const int scaled = eng_obj_is_scaled(depth);   /* PS3_RES_SCALE */
+    return eng_depth_snapshot_px(depth, scaled ? res_px(w) : w, scaled ? res_px(h) : h);
+}
+
 static u32 eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fmt)
 {
     (void)user;
     id<MTLTexture> src = eng_obj(depth);
     const int k = rsx_fmt == RSX_TEX_FMT_A8R8G8B8 ? 0 : rsx_fmt == RSX_TEX_FMT_DEPTH16 ? 1 : -1;
-    if (k < 0 || !src || !w || !h || w > [src width] || h > [src height] || s_eng_depth_color_failed)
+    /* PS3_RES_SCALE: the texture stays the guest's w x h (packed depth bits
+     * in guest memory's layout, not to be filtered); from a scaled depth
+     * target each texel takes the depth under its centre. */
+    const int scaled = eng_obj_is_scaled(depth);
+    if (scaled) {
+        if (k < 0 || !src || !w || !h || res_px(w) > [src width] || res_px(h) > [src height] ||
+            s_eng_depth_color_scaled_failed)
+            return 0;
+        if (!s_eng_depth_color_scaled_pso[k]) {
+            static const MTLPixelFormat sformats[2] = { MTLPixelFormatRGBA8Unorm, MTLPixelFormatR16Unorm };
+            NSError* err = nil;
+            id<MTLLibrary> lib = [s_dev newLibraryWithSource:
+                                     [NSString stringWithUTF8String:kEngDepthColorScaledMSL]
+                                                     options:nil error:&err];
+            MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+            pd.vertexFunction   = [lib newFunctionWithName:@"eng_depth_color_scaled_vs"];
+            pd.fragmentFunction = [lib newFunctionWithName:k ? @"eng_depth_d16_scaled_fs" : @"eng_depth_argb_scaled_fs"];
+            pd.colorAttachments[0].pixelFormat = sformats[k];
+            if (lib) s_eng_depth_color_scaled_pso[k] = [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+            if (!s_eng_depth_color_scaled_pso[k]) {
+                fprintf(stderr, "[rsx engine/metal] scaled depth-as-colour pipeline failed: %s\n",
+                        [[err localizedDescription] UTF8String]);
+                s_eng_depth_color_scaled_failed = 1;
+                return 0;
+            }
+        }
+    }
+    if (k < 0 || !src || !w || !h || (!scaled && (w > [src width] || h > [src height])) || s_eng_depth_color_failed)
         return 0;
     if (s_eng_rec_count >= ENG_MAX_RECORDS) { s_eng_dropped++; return 0; }
     static const MTLPixelFormat formats[2] = { MTLPixelFormatRGBA8Unorm, MTLPixelFormatR16Unorm };
@@ -3705,6 +3987,12 @@ static void eng_bind_vertex_textures(void* user, const u32* textures,
 static void eng_set_viewport(void* user, float x, float y, float w, float h)
 {
     (void)user;
+    if (s_res_scale != 1.0f) {   /* PS3_RES_SCALE: the targets' pixels */
+        const float k = s_res_scale;
+        s_eng_pending.vp[0] = x * k; s_eng_pending.vp[1] = y * k;
+        s_eng_pending.vp[2] = w * k; s_eng_pending.vp[3] = h * k;
+        return;
+    }
     s_eng_pending.vp[0] = x; s_eng_pending.vp[1] = y;
     s_eng_pending.vp[2] = w; s_eng_pending.vp[3] = h;
 }
@@ -3712,6 +4000,15 @@ static void eng_set_viewport(void* user, float x, float y, float w, float h)
 static void eng_set_scissor(void* user, u32 x, u32 y, u32 w, u32 h)
 {
     (void)user;
+    if (s_res_scale != 1.0f) {
+        /* PS3_RES_SCALE: both edges rounded the way res_px sizes the target,
+         * so a scissor that reaches the guest's edge reaches the target's. */
+        const u32 x0 = res_px(x), y0 = res_px(y);
+        s_eng_pending.sc[0] = x0; s_eng_pending.sc[1] = y0;
+        s_eng_pending.sc[2] = w ? res_px(x + w) - x0 : 0;
+        s_eng_pending.sc[3] = h ? res_px(y + h) - y0 : 0;
+        return;
+    }
     s_eng_pending.sc[0] = x; s_eng_pending.sc[1] = y;
     s_eng_pending.sc[2] = w; s_eng_pending.sc[3] = h;
 }
@@ -3793,6 +4090,15 @@ static void eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
  * load action, which would clear the whole attachment. */
 static void eng_clear_rect_into(EngRecord* r, u32 x, u32 y, u32 w, u32 h)
 {
+    /* PS3_RES_SCALE: the rectangle in the target's pixels, its edges rounded
+     * as a scissor's are (eng_set_scissor); w and h are not 0 here, and at a
+     * scale of 1 or more neither is what they become. */
+    if (s_res_scale != 1.0f && eng_obj_is_scaled(r->kind == ENG_REC_CLEAR_DS ? r->depth : r->rt[0])) {
+        const u32 x0 = res_px(x), y0 = res_px(y);
+        r->sc[0] = x0; r->sc[1] = y0;
+        r->sc[2] = res_px(x + w) - x0; r->sc[3] = res_px(y + h) - y0;
+        return;
+    }
     r->sc[0] = x; r->sc[1] = y;
     r->sc[2] = w; r->sc[3] = h;
 }
@@ -4055,8 +4361,12 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
             id<MTLTexture> src = eng_obj(r->depth);
             id<MTLTexture> dst = eng_obj(r->resolve_dst);
             /* The destination's format names the conversion. */
+            /* PS3_RES_SCALE: from a scaled depth target into the guest-sized
+             * texture, the depth under each texel's centre. */
+            const int dc_scaled = eng_obj_is_scaled(r->depth) && !eng_obj_is_scaled(r->resolve_dst);
             id<MTLRenderPipelineState> pso = !dst ? nil :
-                s_eng_depth_color_pso[[dst pixelFormat] == MTLPixelFormatR16Unorm];
+                (dc_scaled ? s_eng_depth_color_scaled_pso : s_eng_depth_color_pso)
+                    [[dst pixelFormat] == MTLPixelFormatR16Unorm];
             if (!src || !pso) { s_eng_encoding_failed = 1; continue; }
             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
             rp.colorAttachments[0].texture     = dst;
@@ -4067,6 +4377,7 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
             s_ft_resolves++;
             [e setRenderPipelineState:pso];
             [e setFragmentTexture:src atIndex:0];
+            if (dc_scaled) [e setFragmentBytes:&s_res_scale length:sizeof s_res_scale atIndex:0];
             [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [e endEncoding];
             continue;
@@ -4399,6 +4710,75 @@ static id<MTLTexture> eng_smaa(id<MTLCommandBuffer> cb, id<MTLTexture> src)
     return s_eng_smaa_out;
 }
 
+/* PS3_DOWNSCALE (supersampling, on by default): a picture larger than its
+ * place in the window -- an internal resolution above the window's
+ * (PS3_RES_SCALE) -- would reach the drawable through the present's bilinear
+ * sample, which reads four source pixels per output pixel: at 2x and above
+ * most of the extra pixels are lost and edges still shimmer. It is reduced
+ * first with a Lanczos filter (MPSImageLanczosScale), every source pixel
+ * weighed in, into a texture of the place's size, and the present is then
+ * 1:1. The present's sharpening (PS3_SHARPEN) therefore works on the reduced
+ * picture. PS3_DOWNSCALE=0: the bilinear sample as before. A picture no larger
+ * than its place (every one at PS3_RES_SCALE 1) takes the old path. */
+static int eng_downscale_from(const char* e)
+{
+    if (!e || !*e) return 1;
+    if (!strcmp(e, "0") || !strcasecmp(e, "off")) return 0;
+    if (!strcasecmp(e, "lanczos") || !strcmp(e, "1")) return 1;
+    fprintf(stderr, "[RSX metal] PS3_DOWNSCALE=%s unknown (0, lanczos); on\n", e);
+    return 1;
+}
+static int s_eng_down_on = -1;      /* PS3_DOWNSCALE; 0 also after it failed */
+static id  s_eng_down_kernel;       /* MPSImageLanczosScale */
+static id<MTLTexture> s_eng_down_out;
+static void eng_downscale_fail(const char* why)
+{
+    if (!s_eng_down_on) return;
+    s_eng_down_on = 0;
+    s_eng_down_kernel = nil; s_eng_down_out = nil;
+    fprintf(stderr, "[RSX metal] supersampling downscale unavailable (%s); the present samples the picture\n", why);
+}
+/* src reduced into a private texture of ow x oh; nil when it cannot. */
+static id<MTLTexture> eng_lanczos(id<MTLCommandBuffer> cb, id<MTLTexture> src, NSUInteger ow, NSUInteger oh)
+{
+#if ENG_HAVE_MPS
+    static Class lanczos;
+    if (!lanczos) {
+        dlopen("/System/Library/Frameworks/MetalPerformanceShaders.framework/MetalPerformanceShaders",
+               RTLD_LAZY | RTLD_LOCAL);
+        lanczos = NSClassFromString(@"MPSImageLanczosScale");
+        if (!lanczos) { eng_downscale_fail("MetalPerformanceShaders is not on this system"); return nil; }
+    }
+    if (!s_eng_down_kernel) {
+        s_eng_down_kernel = [[lanczos alloc] initWithDevice:s_dev];
+        if (!s_eng_down_kernel) { eng_downscale_fail("not supported on this GPU"); return nil; }
+        /* The filter's taps past the picture's edge read the edge pixel, not
+         * black: with MPS's default (zero) the outer row and column come out
+         * darker, a 1-pixel frame. */
+        ((MPSImageLanczosScale*)s_eng_down_kernel).edgeMode = MPSImageEdgeModeClamp;
+    }
+    if (!([src usage] & MTLTextureUsageShaderRead)) { eng_downscale_fail("the picture cannot be read by a shader"); return nil; }
+    if (!s_eng_down_out || [s_eng_down_out width] != ow || [s_eng_down_out height] != oh ||
+        [s_eng_down_out pixelFormat] != [src pixelFormat]) {
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:[src pixelFormat]
+                                                                                      width:ow height:oh
+                                                                                  mipmapped:NO];
+        td.usage       = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        s_eng_down_out = [s_dev newTextureWithDescriptor:td];
+        if (!s_eng_down_out) { eng_downscale_fail("no memory for its output"); return nil; }
+        fprintf(stderr, "[RSX metal] supersampling: %lux%lu reduced to %lux%lu (Lanczos)\n",
+                (unsigned long)[src width], (unsigned long)[src height], (unsigned long)ow, (unsigned long)oh);
+    }
+    [(MPSImageLanczosScale*)s_eng_down_kernel encodeToCommandBuffer:cb sourceTexture:src destinationTexture:s_eng_down_out];
+    return s_eng_down_out;
+#else
+    (void)cb; (void)src; (void)ow; (void)oh;
+    eng_downscale_fail("built without MetalPerformanceShaders");
+    return nil;
+#endif
+}
+
 /* Put a surface on the drawable. A straight blit would need matching formats
  * and sizes; a full-screen sample needs neither, and the guest's surfaces are
  * routinely a different size from the window.
@@ -4414,6 +4794,21 @@ static void eng_blit_to_display(id<MTLCommandBuffer> cb, id<MTLTexture> src,
     eng_post_options();
     if (s_eng_fxaa) { id<MTLTexture> t = eng_fxaa(cb, src); if (t) src = t; }
     else if (s_eng_smaa) { id<MTLTexture> t = eng_smaa(cb, src); if (t) src = t; }
+    /* PS3_DOWNSCALE: a picture larger than its place in the window is reduced
+     * to that size with a Lanczos filter; the present is then 1:1. */
+    if (s_res_scale != 1.0f && !s_headless && !s_host) {
+        if (s_eng_down_on < 0) s_eng_down_on = eng_downscale_from(getenv("PS3_DOWNSCALE"));
+        if (s_eng_down_on) {
+            const double ddw = (double)[dst width], ddh = (double)[dst height];
+            const double dsw = (double)[src width], dsh = (double)[src height];
+            const double dfit = fmin(ddw / dsw, ddh / dsh);
+            const double ow = floor(dsw * dfit + 0.5), oh = floor(dsh * dfit + 0.5);
+            if (ow >= 1.0 && oh >= 1.0 && ow < dsw && oh < dsh) {
+                id<MTLTexture> t = eng_lanczos(cb, src, (NSUInteger)ow, (NSUInteger)oh);
+                if (t) src = t;
+            }
+        }
+    }
     if (!s_eng_blit_pso || s_eng_blit_pso_fmt != [dst pixelFormat]) {
         MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
         pd.vertexFunction   = [s_eng_helper_lib newFunctionWithName:@"eng_fullscreen_vs"];
@@ -4445,7 +4840,11 @@ static void eng_blit_to_display(id<MTLCommandBuffer> cb, id<MTLTexture> src,
     [e setViewport:(MTLViewport){floor((dw - vw) * 0.5), floor((dh - vh) * 0.5), vw, vh, 0.0, 1.0}];
     [e setRenderPipelineState:s_eng_blit_pso];
     [e setFragmentTexture:src atIndex:0];
-    const int scaled = !fill && (vw != sw || vh != sh);   /* a resized window filters; 1:1 and the fixed targets stay point-sampled */
+    /* a resized window filters; 1:1 and the fixed targets stay point-sampled
+     * (PS3_RES_SCALE: a fixed target that is not the scaled picture's size --
+     * a host surface -- is filtered too) */
+    const int scaled = (!fill && (vw != sw || vh != sh)) ||
+                       (fill && s_res_scale != 1.0f && (dw != sw || dh != sh));
     [e setFragmentSamplerState:(scaled ? s_default_sampler : s_eng_point_sampler) atIndex:0];
     /* The video out's gamma (cellVideoOutSetGamma, the title's brightness
      * setting): out = in^gamma, as RPCS3's calibration pass applies it. The
@@ -4585,7 +4984,26 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
 
 /* Opt-in readback of the game surface, useful on a locked Mac or in CI.
  * Headless submits have completed; windowed captures fence the same queue. */
-static void eng_dump_frame(id<MTLTexture> src)
+/* PS3_RES_SCALE: a w x h RGBA8 image averaged down to dw x dh, each output
+ * pixel the mean of the source pixels its area covers (a box filter: the
+ * picture a guest-sized window would show). In place is fine: the output is
+ * never larger and is written behind the rows it reads. */
+static void eng_res_box_down(u8* px, size_t w, size_t h, size_t dw, size_t dh)
+{
+    for (size_t y = 0; y < dh; y++) {
+        size_t y0 = y * h / dh, y1 = (y + 1) * h / dh; if (y1 <= y0) y1 = y0 + 1;
+        for (size_t x = 0; x < dw; x++) {
+            size_t x0 = x * w / dw, x1 = (x + 1) * w / dw; if (x1 <= x0) x1 = x0 + 1;
+            u32 acc[4] = { 0, 0, 0, 0 }, n = 0;
+            for (size_t yy = y0; yy < y1 && yy < h; yy++)
+                for (size_t xx = x0; xx < x1 && xx < w; xx++, n++)
+                    for (int c = 0; c < 4; c++) acc[c] += px[(yy * w + xx) * 4 + c];
+            for (int c = 0; c < 4; c++) px[(y * dw + x) * 4 + c] = (u8)((acc[c] + n / 2) / (n ? n : 1));
+        }
+    }
+}
+
+static void eng_dump_frame(id<MTLTexture> src, int scaled)
 {
     const char* path = getenv("PS3RECOMP_METAL_FRAME_DUMP");
     if (!path || !*path) return;
@@ -4604,6 +5022,17 @@ static void eng_dump_frame(id<MTLTexture> src)
     }
     [src getBytes:rgba bytesPerRow:w * 4
       fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+    /* PS3_RES_SCALE: the guest's size, so the dump means what it always did
+     * (PS3RECOMP_METAL_FRAME_DUMP_SCALED=1 keeps the scaled picture). */
+    if (scaled) {
+        static int keep = -1;
+        if (keep < 0) { const char* e = getenv("PS3RECOMP_METAL_FRAME_DUMP_SCALED"); keep = e && *e == '1'; }
+        if (!keep) {
+            const size_t dw = (size_t)floor((double)w / s_res_scale + 0.5);
+            const size_t dh = (size_t)floor((double)h / s_res_scale + 0.5);
+            if (dw && dh && dw <= w && dh <= h) { eng_res_box_down(rgba, w, h, dw, dh); w = dw; h = dh; }
+        }
+    }
     FILE* f = fopen(path, "wb");
     if (f) {
         fprintf(f, "P6\n%zu %zu\n255\n", w, h);
@@ -4628,7 +5057,7 @@ static void eng_present(void* user, u32 surface)
     id<MTLTexture> src = eng_obj(surface);
     if (!src) { eng_encode_and_commit(nil); return; }
     eng_encode_and_commit(src);
-    eng_dump_frame(src);
+    eng_dump_frame(src, eng_obj_is_scaled(surface));   /* PS3_RES_SCALE */
 }
 
 static void eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
@@ -4637,6 +5066,21 @@ static void eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
     (void)user;
     id<MTLTexture> t = eng_obj(surface);
     if (!t || !out || !out_pitch || !w || !h) return;
+    if (eng_obj_is_scaled(surface)) {
+        /* PS3_RES_SCALE: the guest asks for its own pixels. */
+        const uint64_t ft_s0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+        const u32 sx0 = res_px(x), sy0 = res_px(y), sx1 = res_px(x + w), sy1 = res_px(y + h);
+        if (sx1 > [t width] || sy1 > [t height] || sx1 <= sx0 || sy1 <= sy0) return;
+        const u32 bpp = eng_target_bpp([t pixelFormat]), sw = sx1 - sx0, shh = sy1 - sy0;
+        u8* big = bpp && out_pitch >= w * bpp ? (u8*)malloc((size_t)sw * shh * bpp) : NULL;
+        if (!big) return;
+        [t getBytes:big bytesPerRow:(NSUInteger)sw * bpp
+         fromRegion:MTLRegionMake2D(sx0, sy0, sw, shh) mipmapLevel:0];
+        eng_res_downsample(big, sw, shh, bpp, w, h, out, out_pitch);
+        free(big);
+        if (ft_s0) ps3_ft_span(PS3_FT_READBACK, 0, w, h, ft_s0, ps3_ft_now());
+        return;
+    }
     if (x + w > [t width] || y + h > [t height]) return;
     const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
     [t getBytes:out bytesPerRow:out_pitch
@@ -4648,8 +5092,29 @@ static void eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
  * requested rectangle to CPU-coherent shared storage. Resolving only the ROI
  * would rescale the source and change its coordinates. Never expose bytes
  * until both the resolve and the copy have completed successfully. */
+static int eng_depth_readback_px(void* user, u32 depth, u32 x, u32 y, u32 w, u32 h,
+                                 float* out, u32 out_pitch);
 static int eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32 h,
                               float* out, u32 out_pitch)
+{
+    if (!eng_obj_is_scaled(depth) || !w || !h || !out)
+        return eng_depth_readback_px(user, depth, x, y, w, h, out, out_pitch);
+    /* PS3_RES_SCALE: read the scaled rectangle, then the pixel under each
+     * guest pixel's centre. */
+    const u32 sx0 = res_px(x), sy0 = res_px(y), sx1 = res_px(x + w), sy1 = res_px(y + h);
+    if (sx1 <= sx0 || sy1 <= sy0 || out_pitch < w * sizeof(float)) return -1;
+    const u32 sw = sx1 - sx0, shh = sy1 - sy0;
+    float* big = (float*)malloc((size_t)sw * shh * sizeof(float));
+    if (!big) return -1;
+    const int rc = eng_depth_readback_px(user, depth, sx0, sy0, sw, shh, big, sw * (u32)sizeof(float));
+    if (rc == 0) eng_res_downsample((const u8*)big, sw, shh, (u32)sizeof(float), w, h, out, out_pitch);
+    free(big);
+    return rc;
+}
+
+/* eng_depth_readback in the target's own pixels. */
+static int eng_depth_readback_px(void* user, u32 depth, u32 x, u32 y, u32 w, u32 h,
+                                 float* out, u32 out_pitch)
 {
     id<MTLTexture> src = eng_obj(depth);
     if (!s_dev || !s_queue || !src || !out || !w || !h ||
@@ -4672,8 +5137,7 @@ static int eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32 h,
                                                      options:MTLResourceStorageModeShared];
         id<MTLBuffer> staging = s_eng_depth_staging;
         if (!staging || ![staging contents]) return -1;
-        const u32 snap = eng_depth_snapshot(user, depth, (u32)[src width],
-                                                        (u32)[src height]);
+        const u32 snap = eng_depth_snapshot_px(depth, (u32)[src width], (u32)[src height]);
         if (!snap) return -1;
         eng_encode_and_commit(nil);
         if (!s_eng_checked_completed) { eng_obj_release(user, snap); return -1; }
@@ -4751,6 +5215,23 @@ int rsx_metal_backend_init(u32 width, u32 height, const char* title)
 
         const char* hl = getenv("PS3RECOMP_METAL_HEADLESS");
         s_headless = (hl && *hl && *hl != '0');
+        /* PS3_RES_SCALE: fixed for the session, before the display surfaces
+         * and the first decompile. */
+        s_res_scale = res_scale_from(getenv("PS3_RES_SCALE"));
+        if (s_res_scale == 0.0f) {   /* auto: from the screen it is shown on */
+#if TARGET_OS_IPHONE
+            s_res_scale = 1.0f;
+#else
+            const char* hs0 = getenv(RSX_HOST_SURFACE_ENV);
+            if (s_headless || (hs0 && *hs0)) {
+                fprintf(stderr, "[RSX metal] %s: no window of our own; native\n", "PS3_RES_SCALE=auto");
+                s_res_scale = 1.0f;
+            } else {
+                s_res_scale = res_scale_auto();
+            }
+#endif
+        }
+        rsx_fp_set_wpos_scale(s_res_scale);
 
         s_dev = MTLCreateSystemDefaultDevice();
         if (!s_dev) {
@@ -4837,6 +5318,19 @@ int rsx_metal_backend_init(u32 width, u32 height, const char* title)
         } else {
             rsx_set_backend(&s_backend_vtable);
         }
+        /* PS3_RES_SCALE lives in the engine's targets: the vtable path draws
+         * at the guest's size, so the display surfaces go back to it. */
+        if (s_res_scale != 1.0f && !s_eng_active) {
+            fprintf(stderr, "[RSX metal] PS3_RES_SCALE needs the draw engine; native resolution\n");
+            s_res_scale = 1.0f;
+            rsx_fp_set_wpos_scale(1.0f);
+            create_depth();
+            if (s_headless) create_offscreen();
+            if (s_layer) s_layer.drawableSize = CGSizeMake((CGFloat)s_width, (CGFloat)s_height);
+        } else if (s_res_scale != 1.0f) {
+            fprintf(stderr, "[RSX metal] PS3_RES_SCALE %.2f: render targets %ux%u -> %ux%u\n",
+                    (double)s_res_scale, s_width, s_height, res_px(s_width), res_px(s_height));
+        }
         fprintf(stderr, "[RSX metal] %s on %s (%ux%u), guest shaders %s, %s path\n",
                 s_headless ? "headless" : s_host ? "host-surface" : "windowed",
                 [[s_dev name] UTF8String], s_width, s_height,
@@ -4894,6 +5388,8 @@ void rsx_metal_backend_shutdown(void)
         s_depth     = nil;
         s_queue     = nil;
         s_dev       = nil;
+        s_res_scale = 1.0f;
+        rsx_fp_set_wpos_scale(1.0f);
         s_ready     = 0;
     }
 }
