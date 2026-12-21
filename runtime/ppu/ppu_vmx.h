@@ -389,15 +389,15 @@ VMX_INL void vmx_vmladduhm(VMX_D, VMX_A, VMX_B, VMX_C) {
 #else
 VMX_INL void vmx_vmladduhm(VMX_D, VMX_A, VMX_B, VMX_C) { vmx_vmladduhm_c(d_, a_, b_, c_); }
 #endif
-VMX_INL void vmx_vmsumubm(VMX_D, VMX_A, VMX_B, VMX_C) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
+VMX_INL void vmx_vmsumubm_c(VMX_D, VMX_A, VMX_B, VMX_C) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
     for (int i = 0; i < 4; i++) { uint32_t s = vmx_w(c, i);
         for (int j = 0; j < 4; j++) s += (uint32_t)a[4 * i + j] * b[4 * i + j];
         vmx_sw(r, i, s); } VMX_OUT; }
-VMX_INL void vmx_vmsummbm(VMX_D, VMX_A, VMX_B, VMX_C) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
+VMX_INL void vmx_vmsummbm_c(VMX_D, VMX_A, VMX_B, VMX_C) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
     for (int i = 0; i < 4; i++) { uint32_t s = vmx_w(c, i);
         for (int j = 0; j < 4; j++) s += (uint32_t)((int32_t)(int8_t)a[4 * i + j] * (int32_t)b[4 * i + j]);
         vmx_sw(r, i, s); } VMX_OUT; }
-VMX_INL void vmx_vmsumuhm(VMX_D, VMX_A, VMX_B, VMX_C) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
+VMX_INL void vmx_vmsumuhm_c(VMX_D, VMX_A, VMX_B, VMX_C) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
     for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_w(c, i) + (uint32_t)vmx_h(a, 2 * i) * vmx_h(b, 2 * i)
                                                         + (uint32_t)vmx_h(a, 2 * i + 1) * vmx_h(b, 2 * i + 1));
     VMX_OUT; }
@@ -406,11 +406,45 @@ VMX_INL void vmx_vmsumuhs(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t* vscr) { VMX_ARGS
         int64_t s = (int64_t)vmx_w(c, i) + (int64_t)vmx_h(a, 2 * i) * vmx_h(b, 2 * i)
                   + (int64_t)vmx_h(a, 2 * i + 1) * vmx_h(b, 2 * i + 1);
         vmx_sw(r, i, vmx_sat_u(s, 0xFFFFFFFFll, vscr)); } VMX_OUT; }
-VMX_INL void vmx_vmsumshm(VMX_D, VMX_A, VMX_B, VMX_C) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
+VMX_INL void vmx_vmsumshm_c(VMX_D, VMX_A, VMX_B, VMX_C) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
     for (int i = 0; i < 4; i++) vmx_sw(r, i, (uint32_t)((int32_t)vmx_w(c, i)
         + (int32_t)(int16_t)vmx_h(a, 2 * i) * (int16_t)vmx_h(b, 2 * i)
         + (int32_t)(int16_t)vmx_h(a, 2 * i + 1) * (int16_t)vmx_h(b, 2 * i + 1)));
     VMX_OUT; }
+#if defined(__aarch64__) && !defined(VMX_NO_NEON)
+VMX_INL void vmx_vmsumubm(VMX_D, VMX_A, VMX_B, VMX_C) {
+    const uint8x16_t x = vld1q_u8((const uint8_t*)a_), y = vld1q_u8((const uint8_t*)b_);
+    const uint32x4_t c = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)c_)));
+    const uint32x4_t lo = vpaddlq_u16(vmull_u8(vget_low_u8(x), vget_low_u8(y)));
+    const uint32x4_t hi = vpaddlq_u16(vmull_high_u8(x, y));
+    vst1q_u8((uint8_t*)d_, vrev32q_u8(vreinterpretq_u8_u32(vaddq_u32(c, vpaddq_u32(lo, hi))))); }
+VMX_INL void vmx_vmsummbm(VMX_D, VMX_A, VMX_B, VMX_C) {
+    const int8x16_t x = vld1q_s8((const int8_t*)a_);
+    const uint8x16_t y = vld1q_u8((const uint8_t*)b_);
+    const int32x4_t c = vreinterpretq_s32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)c_)));
+    const int32x4_t lo = vpaddlq_s16(vmulq_s16(vmovl_s8(vget_low_s8(x)), vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(y)))));
+    const int32x4_t hi = vpaddlq_s16(vmulq_s16(vmovl_high_s8(x), vreinterpretq_s16_u16(vmovl_high_u8(y))));
+    vst1q_u8((uint8_t*)d_, vrev32q_u8(vreinterpretq_u8_s32(vaddq_s32(c, vpaddq_s32(lo, hi))))); }
+VMX_INL void vmx_vmsumuhm(VMX_D, VMX_A, VMX_B, VMX_C) {
+    const uint16x8_t x = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8((const uint8_t*)a_))),
+                     y = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8((const uint8_t*)b_)));
+    const uint32x4_t c = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)c_)));
+    const uint32x4_t lo = vmull_u16(vget_low_u16(x), vget_low_u16(y));
+    const uint32x4_t hi = vmull_high_u16(x, y);
+    vst1q_u8((uint8_t*)d_, vrev32q_u8(vreinterpretq_u8_u32(vaddq_u32(c, vpaddq_u32(lo, hi))))); }
+VMX_INL void vmx_vmsumshm(VMX_D, VMX_A, VMX_B, VMX_C) {
+    const int16x8_t x = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8((const uint8_t*)a_))),
+                    y = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8((const uint8_t*)b_)));
+    const int32x4_t c = vreinterpretq_s32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)c_)));
+    const int32x4_t lo = vmull_s16(vget_low_s16(x), vget_low_s16(y));
+    const int32x4_t hi = vmull_high_s16(x, y);
+    vst1q_u8((uint8_t*)d_, vrev32q_u8(vreinterpretq_u8_s32(vaddq_s32(c, vpaddq_s32(lo, hi))))); }
+#else
+VMX_INL void vmx_vmsumubm(VMX_D, VMX_A, VMX_B, VMX_C) { vmx_vmsumubm_c(d_, a_, b_, c_); }
+VMX_INL void vmx_vmsummbm(VMX_D, VMX_A, VMX_B, VMX_C) { vmx_vmsummbm_c(d_, a_, b_, c_); }
+VMX_INL void vmx_vmsumuhm(VMX_D, VMX_A, VMX_B, VMX_C) { vmx_vmsumuhm_c(d_, a_, b_, c_); }
+VMX_INL void vmx_vmsumshm(VMX_D, VMX_A, VMX_B, VMX_C) { vmx_vmsumshm_c(d_, a_, b_, c_); }
+#endif
 VMX_INL void vmx_vmsumshs(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t* vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
     for (int i = 0; i < 4; i++) {
         int64_t s = (int64_t)(int32_t)vmx_w(c, i) + (int64_t)(int16_t)vmx_h(a, 2 * i) * (int16_t)vmx_h(b, 2 * i)
@@ -458,12 +492,51 @@ VMX_INL void vmx_vpkuwum(VMX_D, VMX_A, VMX_B, uint32_t* vscr) { (void)vscr;
 VMX_INL void vmx_vpkuhum(VMX_D, VMX_A, VMX_B, uint32_t* vscr) { vmx_vpkuhum_c(d_, a_, b_, vscr); }
 VMX_INL void vmx_vpkuwum(VMX_D, VMX_A, VMX_B, uint32_t* vscr) { vmx_vpkuwum_c(d_, a_, b_, vscr); }
 #endif
-VMX_PACK(vmx_vpkuhus, 8, vmx_h, vmx_sb, (uint8_t)vmx_sat_u(x, 0xFF, vscr))
-VMX_PACK(vmx_vpkuwus, 4, vmx_w, vmx_sh, (uint16_t)vmx_sat_u(x, 0xFFFF, vscr))
-VMX_PACK(vmx_vpkshus, 8, vmx_h, vmx_sb, (uint8_t)vmx_sat_u((int16_t)x, 0xFF, vscr))
-VMX_PACK(vmx_vpkswus, 4, vmx_w, vmx_sh, (uint16_t)vmx_sat_u((int32_t)x, 0xFFFF, vscr))
-VMX_PACK(vmx_vpkshss, 8, vmx_h, vmx_sb, (uint8_t)vmx_sat_s((int16_t)x, -128, 127, vscr))
-VMX_PACK(vmx_vpkswss, 4, vmx_w, vmx_sh, (uint16_t)vmx_sat_s((int32_t)x, -32768, 32767, vscr))
+VMX_PACK(vmx_vpkuhus_c, 8, vmx_h, vmx_sb, (uint8_t)vmx_sat_u(x, 0xFF, vscr))
+VMX_PACK(vmx_vpkuwus_c, 4, vmx_w, vmx_sh, (uint16_t)vmx_sat_u(x, 0xFFFF, vscr))
+VMX_PACK(vmx_vpkshus_c, 8, vmx_h, vmx_sb, (uint8_t)vmx_sat_u((int16_t)x, 0xFF, vscr))
+VMX_PACK(vmx_vpkswus_c, 4, vmx_w, vmx_sh, (uint16_t)vmx_sat_u((int32_t)x, 0xFFFF, vscr))
+VMX_PACK(vmx_vpkshss_c, 8, vmx_h, vmx_sb, (uint8_t)vmx_sat_s((int16_t)x, -128, 127, vscr))
+VMX_PACK(vmx_vpkswss_c, 4, vmx_w, vmx_sh, (uint16_t)vmx_sat_s((int32_t)x, -32768, 32767, vscr))
+#if defined(__aarch64__) && !defined(VMX_NO_NEON)
+VMX_INL void vmx_vpkuhus(VMX_D, VMX_A, VMX_B, uint32_t* vscr) {
+    const uint16x8_t x = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8((const uint8_t*)a_))),
+                     y = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8((const uint8_t*)b_)));
+    if (__builtin_expect(vmaxvq_u16(vorrq_u16(x, y)) > 0xFFu, 0)) *vscr |= VMX_SAT;
+    vst1q_u8((uint8_t*)d_, vcombine_u8(vqmovn_u16(x), vqmovn_u16(y))); }
+VMX_INL void vmx_vpkuwus(VMX_D, VMX_A, VMX_B, uint32_t* vscr) {
+    const uint32x4_t x = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)a_))),
+                     y = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)b_)));
+    if (__builtin_expect(vmaxvq_u32(vorrq_u32(x, y)) > 0xFFFFu, 0)) *vscr |= VMX_SAT;
+    vst1q_u8((uint8_t*)d_, vrev16q_u8(vreinterpretq_u8_u16(vcombine_u16(vqmovn_u32(x), vqmovn_u32(y))))); }
+VMX_INL void vmx_vpkshus(VMX_D, VMX_A, VMX_B, uint32_t* vscr) {
+    const int16x8_t x = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8((const uint8_t*)a_))),
+                    y = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8((const uint8_t*)b_)));
+    if (__builtin_expect(vminvq_s16(vminq_s16(x, y)) < 0 || vmaxvq_s16(vmaxq_s16(x, y)) > 255, 0)) *vscr |= VMX_SAT;
+    vst1q_u8((uint8_t*)d_, vcombine_u8(vqmovun_s16(x), vqmovun_s16(y))); }
+VMX_INL void vmx_vpkswus(VMX_D, VMX_A, VMX_B, uint32_t* vscr) {
+    const int32x4_t x = vreinterpretq_s32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)a_))),
+                    y = vreinterpretq_s32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)b_)));
+    if (__builtin_expect(vminvq_s32(vminq_s32(x, y)) < 0 || vmaxvq_s32(vmaxq_s32(x, y)) > 65535, 0)) *vscr |= VMX_SAT;
+    vst1q_u8((uint8_t*)d_, vrev16q_u8(vreinterpretq_u8_u16(vcombine_u16(vqmovun_s32(x), vqmovun_s32(y))))); }
+VMX_INL void vmx_vpkshss(VMX_D, VMX_A, VMX_B, uint32_t* vscr) {
+    const int16x8_t x = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8((const uint8_t*)a_))),
+                    y = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8((const uint8_t*)b_)));
+    if (__builtin_expect(vminvq_s16(vminq_s16(x, y)) < -128 || vmaxvq_s16(vmaxq_s16(x, y)) > 127, 0)) *vscr |= VMX_SAT;
+    vst1q_s8((int8_t*)d_, vcombine_s8(vqmovn_s16(x), vqmovn_s16(y))); }
+VMX_INL void vmx_vpkswss(VMX_D, VMX_A, VMX_B, uint32_t* vscr) {
+    const int32x4_t x = vreinterpretq_s32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)a_))),
+                    y = vreinterpretq_s32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)b_)));
+    if (__builtin_expect(vminvq_s32(vminq_s32(x, y)) < -32768 || vmaxvq_s32(vmaxq_s32(x, y)) > 32767, 0)) *vscr |= VMX_SAT;
+    vst1q_u8((uint8_t*)d_, vrev16q_u8(vreinterpretq_u8_s16(vcombine_s16(vqmovn_s32(x), vqmovn_s32(y))))); }
+#else
+VMX_INL void vmx_vpkuhus(VMX_D, VMX_A, VMX_B, uint32_t* vscr) { vmx_vpkuhus_c(d_, a_, b_, vscr); }
+VMX_INL void vmx_vpkuwus(VMX_D, VMX_A, VMX_B, uint32_t* vscr) { vmx_vpkuwus_c(d_, a_, b_, vscr); }
+VMX_INL void vmx_vpkshus(VMX_D, VMX_A, VMX_B, uint32_t* vscr) { vmx_vpkshus_c(d_, a_, b_, vscr); }
+VMX_INL void vmx_vpkswus(VMX_D, VMX_A, VMX_B, uint32_t* vscr) { vmx_vpkswus_c(d_, a_, b_, vscr); }
+VMX_INL void vmx_vpkshss(VMX_D, VMX_A, VMX_B, uint32_t* vscr) { vmx_vpkshss_c(d_, a_, b_, vscr); }
+VMX_INL void vmx_vpkswss(VMX_D, VMX_A, VMX_B, uint32_t* vscr) { vmx_vpkswss_c(d_, a_, b_, vscr); }
+#endif
 VMX_PACK(vmx_vpkpx, 4, vmx_w, vmx_sh, (uint16_t)(((x >> 24) & 1) << 15 | ((x >> 19) & 0x1F) << 10 |
                                                  ((x >> 11) & 0x1F) << 5 | ((x >> 3) & 0x1F)))
 

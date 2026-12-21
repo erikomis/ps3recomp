@@ -1148,10 +1148,37 @@ static inline u128 spu_cfltu(u128 a, int i8) {
 static inline u128 spu_cflts(u128 a, int i8) { return spu_cflts_exact(a, i8); }
 static inline u128 spu_cfltu(u128 a, int i8) { return spu_cfltu_exact(a, i8); }
 #endif
-static inline u128 spu_csflt(u128 a, int i8) { u128 r; for (int i = 0; i < 4; i++) { const int32_t v = a._s32[i];
+static inline u128 spu_csflt_exact(u128 a, int i8) { u128 r; for (int i = 0; i < 4; i++) { const int32_t v = a._s32[i];
     r._u32[i] = v ? spu__sf_pack(v < 0 ? 0x80000000u : 0, v < 0 ? 0u - (uint32_t)v : (uint32_t)v, -(155 - (i8 & 0xFF))) : 0; } return r; }
-static inline u128 spu_cuflt(u128 a, int i8) { u128 r; for (int i = 0; i < 4; i++) { const uint32_t v = a._u32[i];
+static inline u128 spu_cuflt_exact(u128 a, int i8) { u128 r; for (int i = 0; i < 4; i++) { const uint32_t v = a._u32[i];
     r._u32[i] = v ? spu__sf_pack(0, v, -(155 - (i8 & 0xFF))) : 0; } return r; }
+#if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
+/* Bit-exact 4-lane NEON csflt / cuflt: exact truncation toward zero + extended-range
+ * exponent 255 + underflow to +0 for every 32-bit input and every i8. */
+static inline u128 spu__cflt_pack_neon(uint32x4_t sign, uint32x4_t mag, int i8) {
+    const uint32x4_t lz = vclzq_u32(mag);
+    const int32x4_t biased = vsubq_s32(vdupq_n_s32((i8 & 0xFF) + 3), vreinterpretq_s32_u32(lz));
+    const uint32x4_t norm = vshlq_u32(mag, vreinterpretq_s32_u32(lz));
+    const uint32x4_t frac = vandq_u32(vshrq_n_u32(norm, 8), vdupq_n_u32(0x7FFFFFu));
+    uint32x4_t res = vorrq_u32(sign, vorrq_u32(vshlq_n_u32(vreinterpretq_u32_s32(biased), 23), frac));
+    res = vbslq_u32(vcgtq_s32(biased, vdupq_n_s32(255)), vorrq_u32(sign, vdupq_n_u32(0x7FFFFFFFu)), res);
+    res = vbicq_u32(res, vorrq_u32(vceqzq_u32(mag), vcltq_s32(biased, vdupq_n_s32(1))));
+    u128 r; vst1q_u32(r._u32, res); return r;
+}
+static inline u128 spu_csflt(u128 a, int i8) {
+    const uint32x4_t x = vld1q_u32(a._u32);
+    const uint32x4_t sign = vandq_u32(x, vdupq_n_u32(0x80000000u));
+    const uint32x4_t neg = vsubq_u32(vdupq_n_u32(0), x);
+    const uint32x4_t mag = vbslq_u32(vcltq_s32(vreinterpretq_s32_u32(x), vdupq_n_s32(0)), neg, x);
+    return spu__cflt_pack_neon(sign, mag, i8);
+}
+static inline u128 spu_cuflt(u128 a, int i8) {
+    return spu__cflt_pack_neon(vdupq_n_u32(0), vld1q_u32(a._u32), i8);
+}
+#else
+static inline u128 spu_csflt(u128 a, int i8) { return spu_csflt_exact(a, i8); }
+static inline u128 spu_cuflt(u128 a, int i8) { return spu_cuflt_exact(a, i8); }
+#endif
 
 /* fi -- Floating Interpolate (SPU ISA v1.2, p. 219; frest/frsqest output
  * format p. 215; single-precision rules section 9.1).

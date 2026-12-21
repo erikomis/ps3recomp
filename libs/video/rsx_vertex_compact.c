@@ -5,6 +5,9 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 static float rsx_compact_be_f32(const u8* p)
 {
@@ -345,7 +348,9 @@ static inline u32 rsx_be32(const u8* p)
 }
 static inline u16 rsx_be16(const u8* p)
 {
-    return (u16)((p[0] << 8) | p[1]);
+    u16 w;
+    memcpy(&w, p, 2);
+    return __builtin_bswap16(w);
 }
 
 /* The source element for one reference, exactly as rsx_vertex_fetch_one
@@ -401,7 +406,18 @@ int rsx_vertex_fetch_all(
                        fetch->default_value, 16);
             continue;
         }
-        if (type == RSX_VTX_TYPE_FLOAT && size == 3) {
+        if (type == RSX_VTX_TYPE_FLOAT && size == 4) {
+            RSX_FETCH_LOOP({
+#if defined(__aarch64__)
+                vst1q_u8((u8*)v, vrev32q_u8(vld1q_u8(src)));
+#else
+                const u32 a = rsx_be32(src), b = rsx_be32(src + 4),
+                          c = rsx_be32(src + 8), d = rsx_be32(src + 12);
+                memcpy(&v[0], &a, 4); memcpy(&v[1], &b, 4);
+                memcpy(&v[2], &c, 4); memcpy(&v[3], &d, 4);
+#endif
+            })
+        } else if (type == RSX_VTX_TYPE_FLOAT && size == 3) {
             RSX_FETCH_LOOP({
                 const u32 a = rsx_be32(src), b = rsx_be32(src + 4),
                           c = rsx_be32(src + 8);
@@ -430,37 +446,101 @@ int rsx_vertex_fetch_all(
                 v[2] = (float)z / 511.0f;
                 v[3] = 1.0f;
             })
+        } else if (type == RSX_VTX_TYPE_HALF && size == 2) {
+            RSX_FETCH_LOOP({
+                v[0] = rsx_compact_be_f16(src);
+                v[1] = rsx_compact_be_f16(src + 2);
+                v[2] = 0.0f; v[3] = 1.0f;
+            })
+        } else if (type == RSX_VTX_TYPE_HALF && size == 4) {
+            RSX_FETCH_LOOP({
+                v[0] = rsx_compact_be_f16(src);
+                v[1] = rsx_compact_be_f16(src + 2);
+                v[2] = rsx_compact_be_f16(src + 4);
+                v[3] = rsx_compact_be_f16(src + 6);
+            })
         } else if (type == RSX_VTX_TYPE_HALF && size <= 4) {
             RSX_FETCH_LOOP({
                 v[0] = v[1] = v[2] = 0.0f; v[3] = 1.0f;
-                for (u32 k = 0; k < size; k++) {
-                    const u16 h = rsx_be16(src + k * 2u);
-                    const u32 sign = (u32)(h >> 15) << 31;
-                    const u32 e = (h >> 10) & 0x1F, m = h & 0x3FF;
-                    const u32 bits = e == 0 ? sign
-                        : e == 31 ? (sign | 0x7F800000u | (m << 13))
-                        : (sign | ((e + 112) << 23) | (m << 13));
-                    memcpy(&v[k], &bits, 4);
-                }
+                for (u32 k = 0; k < size; k++)
+                    v[k] = rsx_compact_be_f16(src + k * 2u);
+            })
+        } else if (type == RSX_VTX_TYPE_UNORM8 && size == 4) {
+            RSX_FETCH_LOOP({
+#if defined(__aarch64__)
+                u32 raw; memcpy(&raw, src, 4);
+                const uint16x4_t u16v = vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(raw))));
+                vst1q_f32(v, vdivq_f32(vcvtq_f32_u32(vmovl_u16(u16v)), vdupq_n_f32(255.0f)));
+#else
+                v[0] = src[0] / 255.0f; v[1] = src[1] / 255.0f;
+                v[2] = src[2] / 255.0f; v[3] = src[3] / 255.0f;
+#endif
             })
         } else if (type == RSX_VTX_TYPE_UNORM8 && size <= 4) {
             RSX_FETCH_LOOP({
                 v[0] = v[1] = v[2] = 0.0f; v[3] = 1.0f;
                 for (u32 k = 0; k < size; k++) v[k] = src[k] / 255.0f;
             })
+        } else if (type == RSX_VTX_TYPE_SNORM16 && size == 3) {
+            /* inFAMOUS 2's most common attribute (snorm16x3 positions and normals). */
+            RSX_FETCH_LOOP({
+#if defined(__aarch64__)
+                const int32x4_t sv = { (s16)rsx_be16(src), (s16)rsx_be16(src + 2),
+                                       (s16)rsx_be16(src + 4), 32767 };
+                vst1q_f32(v, vdivq_f32(vcvtq_f32_s32(sv), vdupq_n_f32(32767.0f)));
+#else
+                v[0] = (s16)rsx_be16(src) / 32767.0f;
+                v[1] = (s16)rsx_be16(src + 2) / 32767.0f;
+                v[2] = (s16)rsx_be16(src + 4) / 32767.0f;
+                v[3] = 1.0f;
+#endif
+            })
+        } else if (type == RSX_VTX_TYPE_SNORM16 && size == 4) {
+            RSX_FETCH_LOOP({
+#if defined(__aarch64__)
+                const int16x4_t hv = vreinterpret_s16_u8(vrev16_u8(vld1_u8(src)));
+                vst1q_f32(v, vdivq_f32(vcvtq_f32_s32(vmovl_s16(hv)), vdupq_n_f32(32767.0f)));
+#else
+                v[0] = (s16)rsx_be16(src) / 32767.0f;
+                v[1] = (s16)rsx_be16(src + 2) / 32767.0f;
+                v[2] = (s16)rsx_be16(src + 4) / 32767.0f;
+                v[3] = (s16)rsx_be16(src + 6) / 32767.0f;
+#endif
+            })
         } else if (type == RSX_VTX_TYPE_SNORM16 && size <= 4) {
-            /* inFAMOUS 2's most common attribute (snorm16x3 positions and
-             * normals) used to take the per-element reference decoder. */
             RSX_FETCH_LOOP({
                 v[0] = v[1] = v[2] = 0.0f; v[3] = 1.0f;
                 for (u32 k = 0; k < size; k++)
                     v[k] = (s16)rsx_be16(src + k * 2u) / 32767.0f;
+            })
+        } else if (type == RSX_VTX_TYPE_SINT16 && size == 4) {
+            RSX_FETCH_LOOP({
+#if defined(__aarch64__)
+                const int16x4_t hv = vreinterpret_s16_u8(vrev16_u8(vld1_u8(src)));
+                vst1q_f32(v, vcvtq_f32_s32(vmovl_s16(hv)));
+#else
+                v[0] = (float)(s16)rsx_be16(src);
+                v[1] = (float)(s16)rsx_be16(src + 2);
+                v[2] = (float)(s16)rsx_be16(src + 4);
+                v[3] = (float)(s16)rsx_be16(src + 6);
+#endif
             })
         } else if (type == RSX_VTX_TYPE_SINT16 && size <= 4) {
             RSX_FETCH_LOOP({
                 v[0] = v[1] = v[2] = 0.0f; v[3] = 1.0f;
                 for (u32 k = 0; k < size; k++)
                     v[k] = (float)(s16)rsx_be16(src + k * 2u);
+            })
+        } else if (type == RSX_VTX_TYPE_UINT8 && size == 4) {
+            RSX_FETCH_LOOP({
+#if defined(__aarch64__)
+                u32 raw; memcpy(&raw, src, 4);
+                const uint16x4_t u16v = vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(raw))));
+                vst1q_f32(v, vcvtq_f32_u32(vmovl_u16(u16v)));
+#else
+                v[0] = (float)src[0]; v[1] = (float)src[1];
+                v[2] = (float)src[2]; v[3] = (float)src[3];
+#endif
             })
         } else if (type == RSX_VTX_TYPE_UINT8 && size <= 4) {
             RSX_FETCH_LOOP({
