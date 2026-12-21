@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 /*
  * ps3recomp - Memory management syscalls (implementation)
  */
@@ -38,8 +39,25 @@ static uint32_t sys_mem_alloc_base(void)
     }
     return s_base;
 }
+static uint32_t sys_mem_alloc_size(void)
+{
+    static _Atomic uint32_t s_size = 0;
+    if (!s_size) {
+        const char* e = getenv("PS3_MEM_ALLOC_SIZE");
+        uint32_t s = e ? (uint32_t)strtoul(e, 0, 16) : 0;
+        /* 1 MB aligned, between 16 MB and 3 GB (the lv2 user space above 0x50000000
+         * is untouched); the default stays the 256 MB window every shipped port
+         * booted with. inFAMOUS 1's boot exhausts 256 MB in a retry loop of
+         * sys_memory_allocate(0x100000) -- one allocation per call site per frame
+         * semaphore that never got its release -- and freeing only happens through
+         * the job drain that comes up later, so the window has to cover the whole
+         * boot's working set until then. */
+        s_size = (s >= 0x1000000u && s <= 0xC0000000u && !(s & 0xFFFFF)) ? s : 0x10000000u;
+    }
+    return s_size;
+}
 #define SYS_MEM_ALLOC_BASE  (sys_mem_alloc_base())
-#define SYS_MEM_ALLOC_END   (sys_mem_alloc_base() + 0x10000000u)
+#define SYS_MEM_ALLOC_END   (sys_mem_alloc_base() + sys_mem_alloc_size())
 
 static uint32_t s_total_allocated = 0;
 
@@ -465,7 +483,7 @@ int64_t sys_mmapper_allocate_memory(ppu_context* ctx)
     if (addr_out != 0)
         write_be32(addr_out, addr);
 
-    { static int n = 0; if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) < 4)
+    { static int n = 0; if (PS3_LOG_FIRST(n, 4))
         fprintf(stderr, "[sys_memory] mmapper_allocate_memory size=0x%X -> 0x%08X\n",
                 size, addr); }
 

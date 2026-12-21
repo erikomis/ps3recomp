@@ -101,13 +101,14 @@ static inline void gm_store_bytes(uint8_t* g, const void* src, size_t n)
 /* Compare n guest bytes against a host snapshot (a reservation line). */
 static inline int gm_equal(const uint8_t* g, const void* snap, size_t n)
 {
-    uint8_t buf[256];
-    while (n) {
-        size_t k = n < sizeof buf ? n : sizeof buf;
-        gm_copy_from(buf, g, k);
-        if (memcmp(buf, snap, k)) return 0;
-        g += k; snap = (const uint8_t*)snap + k; n -= k;
-    }
+    /* The same loads as gm_copy_from, compared as they come: most callers
+     * (the overlay scan of every DMA GET) differ in the first word. From the
+     * inFAMOUS 1 port. */
+    const uint8_t* s = (const uint8_t*)snap;
+    size_t i = 0;
+    for (; i < n && (((uintptr_t)(g + i)) & 7u); i++) if (gm_load8(g + i) != s[i]) return 0;
+    for (; i + 8 <= n; i += 8) { uint64_t v = gm_load64(g + i), w; memcpy(&w, s + i, 8); if (v != w) return 0; }
+    for (; i < n; i++) if (gm_load8(g + i) != s[i]) return 0;
     return 1;
 }
 

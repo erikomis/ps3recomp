@@ -457,7 +457,12 @@ static void apply_affinity(pthread_t pt, DWORD_PTR mask)
     cpu_set_t set; CPU_ZERO(&set);
     for (unsigned i = 0; i < 8 * sizeof mask && i < CPU_SETSIZE; i++)
         if (mask & ((DWORD_PTR)1 << i)) CPU_SET(i, &set);
+#  if defined(__ANDROID__)
+    /* bionic has no pthread_setaffinity_np: the kernel call on the thread's tid (PES port). */
+    sched_setaffinity(pthread_gettid_np(pt), sizeof set, &set);
+#  else
     pthread_setaffinity_np(pt, sizeof set, &set);
+#  endif
 #else
     /* Apple Silicon has no thread affinity; QoS (above) is the lever there. */
     (void)pt; (void)mask;

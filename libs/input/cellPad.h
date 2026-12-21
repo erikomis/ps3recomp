@@ -194,6 +194,14 @@ s32 cellPadGetCapabilityInfo(u32 port_no, CellPadCapabilityInfo* info);
 /* NID: 0xBE5C3E81 */
 s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param);
 
+/* Host side (not a PS3 call): a pulse on the port's motors on top of the
+ * title's rumble, e.g. a port's low-health heartbeat. lo = large motor,
+ * hi = small motor, 0-65535; each motor runs at the stronger of the title's
+ * request and the pulse. The level holds until the next call and lapses
+ * 300 ms after the last one; 0, 0 ends it. PS3_RUMBLE=0 silences it and
+ * PS3_RUMBLE_STRENGTH scales it, as they do the title's rumble. */
+void cellPad_host_pulse(int port, unsigned lo, unsigned hi);
+
 /* NID: 0x3733EA3C */
 s32 cellPadClearBuf(u32 port_no);
 

@@ -136,6 +136,20 @@ def read_symbols(buf, shs):
             funcs.append(dict(addr=st_value, size=st_size, name=name))
     return funcs
 
+def text_image(buf, phs):
+    """(bytes, vaddr) spanning EVERY executable PT_LOAD segment, gaps zeroed.
+    Some task ELFs carry a second PF_X segment (TM level-load task: 0x34B00,
+    called from the main text); lifting only the first left it as stubs."""
+    xs = [ph for ph in phs if ph["type"] == 1 and (ph["flags"] & 1)]
+    if not xs:
+        raise SystemExit("No executable PT_LOAD segment found")
+    lo = min(ph["vaddr"] for ph in xs)
+    img = bytearray(max(ph["vaddr"] + ph["filesz"] for ph in xs) - lo)
+    for ph in xs:
+        img[ph["vaddr"] - lo:ph["vaddr"] - lo + ph["filesz"]] = buf[ph["off"]:ph["off"] + ph["filesz"]]
+    return bytes(img), lo
+
+
 
 def pick_text(phs):
     """Return (file_off, vaddr, size) of the executable PT_LOAD segment."""

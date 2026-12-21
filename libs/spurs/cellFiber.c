@@ -25,6 +25,15 @@
 #else
 #include <ucontext.h>
 
+#if defined(__ANDROID__)
+/* bionic declares ucontext_t but has none of the routines. No fiber is ever
+ * created on Android (cellFiberPpuCreateFiber fails there), so the switches
+ * below are unreachable; these keep them compiling and linking. */
+static inline int swapcontext(ucontext_t* o, const ucontext_t* n) { (void)o; (void)n; abort(); }
+static inline int setcontext(const ucontext_t* u) { (void)u; abort(); }
+static inline int getcontext(ucontext_t* u) { (void)u; abort(); }
+#endif
+
 #if defined(__APPLE__)
 /* getcontext() points uc_mcontext at ucontext_t's own __mcontext_data member
  * and writes uc_mcsize (816) bytes there. That member is declared only when
@@ -215,6 +224,12 @@ s32 cellFiberPpuCreateFiber(CellFiber* fiber, CellFiberEntry entry,
         f->in_use = 0;
         return (s32)CELL_FIBER_ERROR_NOMEM;
     }
+#elif defined(__ANDROID__)
+    /* bionic has no getcontext/makecontext/swapcontext. inFAMOUS imports no
+     * cellFiber, so a fiber cannot be started here: creation fails and the
+     * guest gets the error (as the Resistance port's Android build does). */
+    f->in_use = 0;
+    return (s32)CELL_FIBER_ERROR_NOMEM;
 #else
     f->stack = (u8*)malloc(f->stack_size);
     if (!f->stack) {

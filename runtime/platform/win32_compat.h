@@ -687,6 +687,21 @@ static inline BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_FN fn,
  * -----------------------------------------------------------------------*/
 static inline unsigned long long ps3__mono_ns(void)
 {
+#if defined(__ANDROID__) && defined(__aarch64__) && defined(__SIZEOF_INT128__)
+    static unsigned long long s_cnt_mult = 0;
+    static int s_cnt_inited = 0;
+    if (__builtin_expect(!s_cnt_inited, 0)) {
+        unsigned long long freq = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        if (freq > 0) s_cnt_mult = (unsigned long long)(((__uint128_t)1000000000ull << 24) / freq);
+        s_cnt_inited = 1;
+    }
+    if (__builtin_expect(s_cnt_mult != 0, 1)) {
+        unsigned long long v;
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+        return (unsigned long long)(((__uint128_t)v * s_cnt_mult) >> 24);
+    }
+#endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;

@@ -11,9 +11,10 @@
  */
 
 #include <stdlib.h>
+#include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include "spu_coherency.h"
 #ifndef _WIN32
-#include <execinfo.h>
+#include "../platform/ps3_execinfo.h"
 #include <dlfcn.h>
 #endif
 
@@ -203,14 +204,16 @@ void spu_lockline_unlock(void) { spu_lockline_unlock_mask(~0ull); }
 #define SPU_COH_LINES       (1u << (32 - SPU_COH_LINE_SHIFT))   /* 2^25 lines */
 #define SPU_COH_BITMAP_SZ   (SPU_COH_LINES / 8)                 /* 4 MiB */
 
-static unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
+/* Not static: the lifted PPU code's inline stores (ppu_lifter.py) test it
+ * directly, so an ordinary store costs a load and a branch, not two calls. */
+unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
 
 /* Zero until the first GETLLAR anywhere. Keeps the PPU fast path off the
  * bitmap entirely for a title that runs no SPU code, and keeps every existing
  * test that stores through vm_write* paying one compare against a hot global.
  * Written once, under the lock; read unlocked, where a stale zero costs at most
  * one missed event on the very first reservation of the run. */
-static int s_coh_armed;
+int s_coh_armed;   /* read inline by lifted PPU stores too */
 
 /* The SPU contexts that have reserved a line. Sized to match the MFC engine
  * registry in spu_channels.c, which is the ceiling on live SPU contexts. */
@@ -463,7 +466,7 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
         uintptr_t c = (uintptr_t)__atomic_load_n(&s_coh_ctxs[i], __ATOMIC_RELAXED);
         if (c >= lo && c < hi) {
             static int _n = 0;
-            if (__atomic_fetch_add(&_n, 1, __ATOMIC_RELAXED) < 16)
+            if (PS3_LOG_FIRST(_n, 16))
                 fprintf(stderr, "[spu-coh] leaked ctx %p (img=%d) dropped at thread exit\n",
                         (void*)c, ((spu_context*)c)->image_id);
             __atomic_store_n(&s_coh_ctxs[i], NULL, __ATOMIC_RELEASE);

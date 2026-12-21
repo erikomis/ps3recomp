@@ -47,11 +47,11 @@ list(FILTER HLE_SOURCES EXCLUDE REGEX "/tests/")
 # The Vulkan RSX backend is opt-in while it grows (stage V0: clear + present).
 # It loads libvulkan at run time, so building needs only the Vulkan headers --
 # no target-architecture libvulkan, which keeps cross-compiling simple.
-option(PS3RECOMP_RSX_VULKAN "Build the Vulkan RSX backend (Linux)" OFF)
+option(PS3RECOMP_RSX_VULKAN "Build the Vulkan RSX backend (Linux, Android)" OFF)
 list(FILTER HLE_SOURCES EXCLUDE REGEX "rsx_vulkan_backend\\.c$")
 if(PS3RECOMP_RSX_VULKAN)
     if(WIN32 OR APPLE)
-        message(FATAL_ERROR "PS3RECOMP_RSX_VULKAN is Linux-only for now")
+        message(FATAL_ERROR "PS3RECOMP_RSX_VULKAN is Linux/Android-only for now")
     endif()
     find_path(PS3RECOMP_VULKAN_INCLUDE_DIR vulkan/vulkan.h)
     if(NOT PS3RECOMP_VULKAN_INCLUDE_DIR)
@@ -140,7 +140,13 @@ else()
     # cellPad and cellAudio select their SDL2 backends unconditionally off
     # Windows (see PAD_BACKEND_SDL2 / AUDIO_BACKEND_SDL2), so SDL2 is required
     # here -- docs/BUILDING.md already lists it as the Linux/macOS dependency.
-    find_package(SDL2 QUIET)
+    # Android: SDL2 is built from source in the same CMake project (it has to be
+    # the libSDL2.so the APK's SDLActivity loads), so its target already exists.
+    if(ANDROID AND TARGET SDL2::SDL2)
+        set(SDL2_FOUND ON)
+    else()
+        find_package(SDL2 QUIET)
+    endif()
     if(SDL2_FOUND)
         if(TARGET SDL2::SDL2)
             target_link_libraries(ps3recomp_runtime PRIVATE SDL2::SDL2)
@@ -161,6 +167,10 @@ else()
 
     find_package(Threads REQUIRED)
     target_link_libraries(ps3recomp_runtime PRIVATE Threads::Threads)
+    if(ANDROID)
+        # AImageDecoder (PNG texture packs in the Vulkan backend) and logcat.
+        target_link_libraries(ps3recomp_runtime PRIVATE jnigraphics log android)
+    endif()
 endif()
 
 if(APPLE)
@@ -169,11 +179,35 @@ if(APPLE)
         "-framework QuartzCore"
         "-framework Foundation"
         "-framework AppKit"
+        # PS3_UPSCALE=metalfx (macOS 13+); weak, so older systems still start.
+        "-weak_framework MetalFX"
     )
     set_source_files_properties(
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_metal_backend.m"
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     message(STATUS "  Metal:        RSX backend enabled (rsx_metal_backend.m)")
+
+    # The in-game menu / HUD (libs/video/ps3_overlay.mm) on Dear ImGui
+    # (third_party/imgui, v1.92.9b, MIT): the core and its Metal renderer.
+    enable_language(OBJCXX)
+    set(PS3_IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui")
+    target_sources(ps3recomp_runtime PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/ps3_overlay.mm"
+        "${PS3_IMGUI_DIR}/imgui.cpp"
+        "${PS3_IMGUI_DIR}/imgui_draw.cpp"
+        "${PS3_IMGUI_DIR}/imgui_tables.cpp"
+        "${PS3_IMGUI_DIR}/imgui_widgets.cpp"
+        "${PS3_IMGUI_DIR}/backends/imgui_impl_metal.mm")
+    # The include path only for these files (the folder holds a VERSION.txt
+    # and other names that must not shadow system headers elsewhere).
+    set_source_files_properties(
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/ps3_overlay.mm"
+        "${PS3_IMGUI_DIR}/backends/imgui_impl_metal.mm"
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc" INCLUDE_DIRECTORIES "${PS3_IMGUI_DIR}")
+    set_source_files_properties(
+        "${PS3_IMGUI_DIR}/imgui.cpp" "${PS3_IMGUI_DIR}/imgui_draw.cpp"
+        "${PS3_IMGUI_DIR}/imgui_tables.cpp" "${PS3_IMGUI_DIR}/imgui_widgets.cpp"
+        PROPERTIES COMPILE_OPTIONS "-w" INCLUDE_DIRECTORIES "${PS3_IMGUI_DIR}")   # upstream code
 endif()
 
 if(PS3RECOMP_RSX_VULKAN)
@@ -202,7 +236,7 @@ endif()
 #           the standalone binary as an imported target and fails to load
 #           without it)
 set(PS3RECOMP_MSL_TRANSLATION OFF)
-if(UNIX)
+if(UNIX AND NOT ANDROID)  # no Metal on Android; a cross build must not pick up the host spirv-cross
     find_package(glslang CONFIG QUIET)
 
     # spirv-cross's C API. Debian ships it as a shared library and Homebrew as
@@ -261,6 +295,31 @@ if(UNIX)
         endif()
         target_link_libraries(ps3recomp_runtime PRIVATE ps3recomp_msl_translation)
         set(PS3RECOMP_MSL_TRANSLATION ON)
+        # PS3_SHADER_CACHE keys its directory by this translator id instead of
+        # the executable's LC_UUID, so the cached HLSL -> MSL translations
+        # survive a rebuild that leaves the translator alone (every port
+        # update used to start the cache empty: ~7 s of first-sight hitches
+        # in a New Marais walk, 0.8 s warm). The id covers what the cached
+        # text depends on: rsx_shader_msl.cpp/.h, glslang's version and the
+        # spirv-cross libraries' bytes. A changed decompiler changes the HLSL,
+        # which is each entry's key anyway.
+        set(_msl_id "msl-1;${glslang_VERSION}")
+        foreach(_f "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_msl.cpp"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_msl.h"
+                   ${SPVC_LIBS} ${SPVC_PART_msl} ${SPVC_PART_core})
+            if(EXISTS "${_f}" AND NOT IS_DIRECTORY "${_f}")
+                file(SHA256 "${_f}" _h)
+                string(APPEND _msl_id ";${_h}")
+            endif()
+        endforeach()
+        string(SHA256 _msl_id "${_msl_id}")
+        string(SUBSTRING "${_msl_id}" 0 20 _msl_id)
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_metal_backend.m"
+            APPEND PROPERTY COMPILE_DEFINITIONS "PS3_MSL_TRANSLATOR_ID=\"${_msl_id}\"")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_msl.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_msl.h")
+        message(STATUS "  Shaders:      MSL translator id ${_msl_id} (shader cache key)")
         message(STATUS "  Shaders:      guest programs translated to MSL (glslang ${glslang_VERSION}, ${SPVC_LIBS})")
     else()
         message(STATUS "  Shaders:      glslang/spirv-cross not found; Metal backend stays fixed-function")
@@ -272,6 +331,11 @@ endif()
 # libs/video/rsx_shader_spirv.cpp is a stub and the Vulkan backend stays on
 # its fixed-function path.
 if(PS3RECOMP_RSX_VULKAN)
+    # Android builds glslang from source in the same project (its build tree
+    # defines the glslang:: aliases), so there is no package to find.
+    if(ANDROID AND TARGET glslang::glslang AND TARGET glslang::SPIRV)
+        set(glslang_FOUND ON)
+    endif()
     if(glslang_FOUND AND TARGET glslang::glslang AND TARGET glslang::SPIRV)
         set_source_files_properties(
             "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp"
@@ -280,6 +344,16 @@ if(PS3RECOMP_RSX_VULKAN)
         if(TARGET glslang::glslang-default-resource-limits)
             target_link_libraries(ps3recomp_runtime PRIVATE
                 glslang::glslang-default-resource-limits)
+        endif()
+        # With SPIRV-Tools in the same project (Android), the translator runs
+        # the legalization and performance passes after glslang's own list
+        # (rsx_shader_spirv.cpp): Adreno cannot compile the decompiler's
+        # register arrays and their init loops otherwise (PES 2013 and
+        # Resistance ports).
+        if(TARGET SPIRV-Tools-opt)
+            set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp"
+                         APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_HAVE_SPIRV_OPT=1)
+            target_link_libraries(ps3recomp_runtime PRIVATE SPIRV-Tools-opt)
         endif()
         message(STATUS "  Vulkan:       guest programs available (glslang ${glslang_VERSION}); "
                        "opt in with PS3RECOMP_VK_GUEST_PROGRAMS=1")
@@ -305,7 +379,10 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         # tree's caches carry CMAKE_C_FLAGS_RELEASE="" and CMAKE_CXX_FLAGS_RELEASE="",
         # and clang-cl with no /O flag compiles at /Od -- a "Release" runtime
         # was unoptimised without a word. Duplicating a default -O2 is harmless.
-        $<$<CONFIG:Release,RelWithDebInfo>:-O2>
+        # Every configuration but Debug, including none: a port configured
+        # without CMAKE_BUILD_TYPE compiled the whole runtime at -O0 (the
+        # Resistance port found it).
+        $<$<NOT:$<CONFIG:Debug>>:-O2>
     )
     # SSE4.1 (any x86-64 since ~2008): pshufb/blendv for spu_shufb, the
     # hottest SPU op in lifted audio code. Probed rather than assumed: recent
@@ -368,6 +445,10 @@ if(PS3RECOMP_BUILD_TESTS)
     # them and the shape of ucontext_t on _XOPEN_SOURCE, so whether that path
     # works on arm64 is a question to answer rather than assume.
     add_subdirectory(tests/fiber_switch)
+    # The FIFO walker's JUMP forms (libs/video/gcm_fifo_decode.h), header only.
+    add_executable(test_gcm_fifo_decode tests/gcm_fifo_decode/main.c)
+    target_include_directories(test_gcm_fifo_decode PRIVATE libs/video)
+    add_test(NAME gcm_fifo_decode COMMAND test_gcm_fifo_decode)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -378,7 +459,7 @@ endif()
 # run. Builds on any POSIX host: it picks Metal on Apple and the null backend's
 # headless software path everywhere else, so Linux -- which has no real backend
 # yet -- can still run the whole guest command stream end to end in CI.
-if(UNIX)
+if(UNIX AND NOT ANDROID)
     add_executable(ps3recomp_host
         runtime/host/host_posix.c
         runtime/host/host_stubs.c
@@ -432,7 +513,7 @@ endif()
 #
 # The HLE NID table is generated exactly as a port generates it, so the smoke
 # title's firmware imports resolve through the same bridge a game's do.
-if(UNIX)
+if(UNIX AND NOT ANDROID)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(NOT Python3_Interpreter_FOUND)
         message(STATUS "  Boot smoke:   no python3; ps3recomp_boot_smoke not built")
