@@ -33,6 +33,9 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <string.h>
 #include "../../include/ps3emu/ps3_toggles.h"   /* PS3_TOGGLE_FILE: live knobs */
 #include "../../include/ps3emu/ps3_ftrace.h"    /* PS3_FTRACE: compile / texture spans */
@@ -2758,6 +2761,90 @@ static __attribute__((noinline)) int dc_decode_indices(const u8* run, u32 count,
 {
     rsx_vertex_ref* const out = dc.refs;
     u32 n = dc.n_refs;
+#if defined(__aarch64__)
+    _Static_assert(sizeof(rsx_vertex_ref) == 8 && offsetof(rsx_vertex_ref, vertex_id) == 0 &&
+                   offsetof(rsx_vertex_ref, base_index) == 4, "rsx_vertex_ref layout");
+    const uint32x4_t base_v = vdupq_n_u32(base_index);
+    u32 i = 0;
+    if (is_u32) {
+        const uint32x4_t rv32 = vdupq_n_u32(restart_val);
+        for (; i + 4u <= count; i += 4u) {
+            const uint32x4_t idx = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(run + (size_t)i * 4u)));
+            if (!restart_en || __builtin_expect(vmaxvq_u32(vceqq_u32(idx, rv32)) == 0, 1)) {
+                const uint32x4x2_t pair = {{ idx, base_v }};
+                vst2q_u32((u32*)&out[n], pair);
+                n += 4u;
+            } else {
+                for (u32 k = 0; k < 4u; k++) {
+                    u32 raw; memcpy(&raw, run + (size_t)(i + k) * 4u, 4u);
+                    const u32 index = __builtin_bswap32(raw);
+                    if (index == restart_val) {
+                        if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, n)) {
+                            dc.n_refs = n; return 0;
+                        }
+                        continue;
+                    }
+                    out[n].vertex_id = index;
+                    out[n].base_index = base_index;
+                    n++;
+                }
+            }
+        }
+        for (; i < count; i++) {
+            u32 raw; memcpy(&raw, run + (size_t)i * 4u, 4u);
+            const u32 index = __builtin_bswap32(raw);
+            if (restart_en && index == restart_val) {
+                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, n)) {
+                    dc.n_refs = n; return 0;
+                }
+                continue;
+            }
+            out[n].vertex_id = index;
+            out[n].base_index = base_index;
+            n++;
+        }
+    } else {
+        const int r16 = restart_en && restart_val <= 0xFFFFu;
+        const uint16x8_t rv16 = vdupq_n_u16((u16)restart_val);
+        for (; i + 8u <= count; i += 8u) {
+            const uint16x8_t idx = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(run + (size_t)i * 2u)));
+            if (!r16 || __builtin_expect(vmaxvq_u16(vceqq_u16(idx, rv16)) == 0, 1)) {
+                const uint32x4x2_t p0 = {{ vmovl_u16(vget_low_u16(idx)), base_v }};
+                const uint32x4x2_t p1 = {{ vmovl_high_u16(idx), base_v }};
+                vst2q_u32((u32*)&out[n], p0);
+                vst2q_u32((u32*)&out[n + 4u], p1);
+                n += 8u;
+            } else {
+                for (u32 k = 0; k < 8u; k++) {
+                    u16 raw; memcpy(&raw, run + (size_t)(i + k) * 2u, 2u);
+                    const u32 index = (u32)__builtin_bswap16(raw);
+                    if (index == restart_val) {
+                        if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, n)) {
+                            dc.n_refs = n; return 0;
+                        }
+                        continue;
+                    }
+                    out[n].vertex_id = index;
+                    out[n].base_index = base_index;
+                    n++;
+                }
+            }
+        }
+        for (; i < count; i++) {
+            u16 raw; memcpy(&raw, run + (size_t)i * 2u, 2u);
+            const u32 index = (u32)__builtin_bswap16(raw);
+            if (r16 && index == restart_val) {
+                if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, n)) {
+                    dc.n_refs = n; return 0;
+                }
+                continue;
+            }
+            out[n].vertex_id = index;
+            out[n].base_index = base_index;
+            n++;
+        }
+    }
+#else
     if (is_u32) {
         if (restart_en) { DC_DECODE(u32, __builtin_bswap32, 1) }
         else            { DC_DECODE(u32, __builtin_bswap32, 0) }
@@ -2765,6 +2852,7 @@ static __attribute__((noinline)) int dc_decode_indices(const u8* run, u32 count,
         if (restart_en) { DC_DECODE(u16, __builtin_bswap16, 1) }
         else            { DC_DECODE(u16, __builtin_bswap16, 0) }
     }
+#endif
     dc.n_refs = n;
     return 1;
 }

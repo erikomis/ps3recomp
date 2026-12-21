@@ -5,16 +5,40 @@
 
 #include <stdlib.h>   /* getenv, atoi */
 #include <string.h>   /* memcpy       */
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 u32 rsx_log2_ceil(u32 v)
 {
+    if (v <= 1u) return 0u;
+#if defined(__GNUC__) || defined(__clang__)
+    return 32u - (u32)__builtin_clz(v - 1u);
+#else
     u32 l = 0;
     while ((1u << l) < v) l++;
     return l;
+#endif
+}
+
+static inline u32 rsx_morton_spread16(u32 v)
+{
+    v = (v | (v << 8)) & 0x00FF00FFu;
+    v = (v | (v << 4)) & 0x0F0F0F0Fu;
+    v = (v | (v << 2)) & 0x33333333u;
+    v = (v | (v << 1)) & 0x55555555u;
+    return v;
 }
 
 u32 rsx_swizzle_offset(u32 x, u32 y, u32 log2w, u32 log2h)
 {
+    const u32 k = log2w < log2h ? log2w : log2h;
+    if (__builtin_expect(k <= 16u, 1)) {
+        const u32 mask = (k == 16u) ? 0xFFFFu : ((1u << k) - 1u);
+        return rsx_morton_spread16(x & mask) |
+               (rsx_morton_spread16(y & mask) << 1) |
+               (((x >> k) | (y >> k)) << (2u * k));
+    }
     u32 off = 0, shift = 0;
     while (log2w && log2h) {
         off |= (x & 1u) << shift; x >>= 1; shift++;
@@ -167,17 +191,34 @@ int rsx_texture_argb_is_rgba(void)
     return cached;
 }
 
-/* A 5- or 6-bit field widened to 8 bits, and a 4-bit one, exactly as the live
- * draw engine's decode_texel widens them. */
-static u8 expand5(u32 v) { return (u8)(v * 255u / 31u); }
-static u8 expand6(u32 v) { return (u8)(v * 255u / 63u); }
-static u8 expand4(u32 v) { return (u8)(v * 17u); }
+/* A 5- or 6-bit field widened to 8 bits (exact v * 255 / 31 and v * 255 / 63
+ * without integer division), and a 4-bit one. */
+static const u8 s_expand5_lut[32] = {
+      0,   8,  16,  24,  32,  41,  49,  57,  65,  74,  82,  90,  98, 106, 115, 123,
+    131, 139, 148, 156, 164, 172, 180, 189, 197, 205, 213, 222, 230, 238, 246, 255
+};
+static const u8 s_expand6_lut[64] = {
+      0,   4,   8,  12,  16,  20,  24,  28,  32,  36,  40,  44,  48,  52,  56,  60,
+     64,  68,  72,  76,  80,  85,  89,  93,  97, 101, 105, 109, 113, 117, 121, 125,
+    129, 133, 137, 141, 145, 149, 153, 157, 161, 165, 170, 174, 178, 182, 186, 190,
+    194, 198, 202, 206, 210, 214, 218, 222, 226, 230, 234, 238, 242, 246, 250, 255
+};
+static inline u8 expand5(u32 v) { return s_expand5_lut[v & 31u]; }
+static inline u8 expand6(u32 v) { return s_expand6_lut[v & 63u]; }
+static inline u8 expand4(u32 v) { return (u8)(v * 17u); }
 
 /* Guest half-words and words are big-endian. */
-static u32 be16(const u8* p) { return ((u32)p[0] << 8) | p[1]; }
-static u32 be32(const u8* p)
+static inline u32 be16(const u8* p)
 {
-    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+    u16 w;
+    memcpy(&w, p, 2);
+    return (u32)__builtin_bswap16(w);
+}
+static inline u32 be32(const u8* p)
+{
+    u32 w;
+    memcpy(&w, p, 4);
+    return __builtin_bswap32(w);
 }
 
 /* `n` components of `width` bytes, big-endian in guest memory and
@@ -298,6 +339,118 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
             memcpy(d + (size_t)y * dst_pitch,
                    src + (size_t)y * tl->row_bytes, (size_t)w * sbpp);
         return;
+    }
+
+    /* Fast linear row paths (no per-texel switch, NEON 16 bytes/iter on ARM64). */
+    if (!tl->swizzled) {
+        if (tl->base_format == 0x85u || tl->base_format == 0x9Eu) {
+            const int force_a = (tl->base_format == 0x9Eu);
+            if (argb_as_rgba && !force_a) {
+                for (u32 y = 0; y < h; y++)
+                    memcpy(d + (size_t)y * dst_pitch,
+                           src + (size_t)y * tl->row_bytes, (size_t)w * 4u);
+                return;
+            }
+#if defined(__aarch64__)
+            static const u8 shuf_argb[16] = {
+                1, 2, 3, 0,  5, 6, 7, 4,  9, 10, 11, 8,  13, 14, 15, 12
+            };
+            const uint8x16_t perm = vld1q_u8(shuf_argb);
+            const uint8x16_t amask = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000u));
+            for (u32 y = 0; y < h; y++) {
+                const u8* srow = src + (size_t)y * tl->row_bytes;
+                u8* drow = d + (size_t)y * dst_pitch;
+                u32 x = 0;
+                for (; x + 4u <= w; x += 4u) {
+                    uint8x16_t v = vld1q_u8(srow + (size_t)x * 4u);
+                    if (!argb_as_rgba) v = vqtbl1q_u8(v, perm);
+                    if (force_a) v = vorrq_u8(v, amask);
+                    vst1q_u8(drow + (size_t)x * 4u, v);
+                }
+                for (; x < w; x++) {
+                    const u8* s = srow + (size_t)x * 4u;
+                    u8* dp = drow + (size_t)x * 4u;
+                    if (argb_as_rgba) { dp[0] = s[0]; dp[1] = s[1]; dp[2] = s[2]; dp[3] = force_a ? 255 : s[3]; }
+                    else              { dp[0] = s[1]; dp[1] = s[2]; dp[2] = s[3]; dp[3] = force_a ? 255 : s[0]; }
+                }
+            }
+            return;
+#endif
+        }
+#if defined(__aarch64__)
+        if (tl->fmt == RSX_TEXFMT_R16 || tl->fmt == RSX_TEXFMT_R16G16 ||
+            tl->fmt == RSX_TEXFMT_R16G16F || tl->fmt == RSX_TEXFMT_R16G16B16A16F) {
+            const size_t nbytes = (size_t)w * sbpp;
+            for (u32 y = 0; y < h; y++) {
+                const u8* srow = src + (size_t)y * tl->row_bytes;
+                u8* drow = d + (size_t)y * dst_pitch;
+                size_t i = 0;
+                for (; i + 16u <= nbytes; i += 16u)
+                    vst1q_u8(drow + i, vrev16q_u8(vld1q_u8(srow + i)));
+                for (; i + 2u <= nbytes; i += 2u) {
+                    drow[i] = srow[i + 1]; drow[i + 1] = srow[i];
+                }
+            }
+            return;
+        }
+        if ((tl->fmt == RSX_TEXFMT_R32F && tl->base_format != 0x90u) ||
+            tl->fmt == RSX_TEXFMT_R32G32B32A32F) {
+            const size_t nbytes = (size_t)w * sbpp;
+            for (u32 y = 0; y < h; y++) {
+                const u8* srow = src + (size_t)y * tl->row_bytes;
+                u8* drow = d + (size_t)y * dst_pitch;
+                size_t i = 0;
+                for (; i + 16u <= nbytes; i += 16u)
+                    vst1q_u8(drow + i, vrev32q_u8(vld1q_u8(srow + i)));
+                for (; i + 4u <= nbytes; i += 4u) {
+                    u32 v = be32(srow + i);
+                    memcpy(drow + i, &v, 4);
+                }
+            }
+            return;
+        }
+#endif
+    } else if (l2w <= 16u && l2h <= 16u) {
+        /* Swizzled fast paths with y-part hoisted out of the x loop. */
+        const u32 k = l2w < l2h ? l2w : l2h;
+        const u32 mask = (k == 16u) ? 0xFFFFu : ((1u << k) - 1u);
+        const u32 hi_sh = 2u * k;
+        if (tl->base_format == 0x85u || tl->base_format == 0x9Eu) {
+            const int force_a = (tl->base_format == 0x9Eu);
+            for (u32 y = 0; y < h; y++) {
+                const u32 y_off = (rsx_morton_spread16(y & mask) << 1) | ((y >> k) << hi_sh);
+                u8* drow = d + (size_t)y * dst_pitch;
+                for (u32 x = 0; x < w; x++) {
+                    const u32 off = y_off | rsx_morton_spread16(x & mask) | ((x >> k) << hi_sh);
+                    const u8* s = src + (size_t)off * 4u;
+                    u8* dp = drow + (size_t)x * 4u;
+                    if (argb_as_rgba) { dp[0] = s[0]; dp[1] = s[1]; dp[2] = s[2]; dp[3] = force_a ? 255 : s[3]; }
+                    else              { dp[0] = s[1]; dp[1] = s[2]; dp[2] = s[3]; dp[3] = force_a ? 255 : s[0]; }
+                }
+            }
+            return;
+        }
+        if (tl->fmt == RSX_TEXFMT_R8) {
+            for (u32 y = 0; y < h; y++) {
+                const u32 y_off = (rsx_morton_spread16(y & mask) << 1) | ((y >> k) << hi_sh);
+                u8* drow = d + (size_t)y * dst_pitch;
+                for (u32 x = 0; x < w; x++)
+                    drow[x] = src[y_off | rsx_morton_spread16(x & mask) | ((x >> k) << hi_sh)];
+            }
+            return;
+        }
+        if (tl->fmt == RSX_TEXFMT_R8G8) {
+            for (u32 y = 0; y < h; y++) {
+                const u32 y_off = (rsx_morton_spread16(y & mask) << 1) | ((y >> k) << hi_sh);
+                u8* drow = d + (size_t)y * dst_pitch;
+                for (u32 x = 0; x < w; x++) {
+                    const u32 off = y_off | rsx_morton_spread16(x & mask) | ((x >> k) << hi_sh);
+                    drow[x * 2u] = src[off * 2u];
+                    drow[x * 2u + 1u] = src[off * 2u + 1u];
+                }
+            }
+            return;
+        }
     }
 
     /* Morton order interleaves the low bits of x and y, so a swizzled image
