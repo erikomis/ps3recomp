@@ -1712,11 +1712,30 @@ static inline u128 spu_rotqmbyi(u128 a, int i7) { return spu_rotqmbyi_ref(a, i7)
 #endif
 
 /* ---- Phase 3: halfword/byte immediate logic ---- */
-static inline u128 spu_andhi(u128 a, int32_t imm) { u128 r; uint16_t v=(uint16_t)imm; for(int i=0;i<8;i++) r._u16[i]=a._u16[i]&v; return r; }
-static inline u128 spu_andbi(u128 a, int32_t imm) { u128 r; uint8_t  v=(uint8_t)imm;  for(int i=0;i<16;i++) r._u8[i]=a._u8[i]&v;   return r; }
-static inline u128 spu_orhi(u128 a, int32_t imm)  { u128 r; uint16_t v=(uint16_t)imm; for(int i=0;i<8;i++) r._u16[i]=a._u16[i]|v; return r; }
-static inline u128 spu_orbi(u128 a, int32_t imm)  { u128 r; uint8_t  v=(uint8_t)imm;  for(int i=0;i<16;i++) r._u8[i]=a._u8[i]|v;   return r; }
-static inline u128 spu_xorhi(u128 a, int32_t imm) { u128 r; uint16_t v=(uint16_t)imm; for(int i=0;i<8;i++) r._u16[i]=a._u16[i]^v; return r; }
+static inline u128 spu_andhi_ref(u128 a, int32_t imm) { u128 r; uint16_t v=(uint16_t)imm; for(int i=0;i<8;i++) r._u16[i]=a._u16[i]&v; return r; }
+static inline u128 spu_andbi_ref(u128 a, int32_t imm) { u128 r; uint8_t  v=(uint8_t)imm;  for(int i=0;i<16;i++) r._u8[i]=a._u8[i]&v;   return r; }
+static inline u128 spu_orhi_ref(u128 a, int32_t imm)  { u128 r; uint16_t v=(uint16_t)imm; for(int i=0;i<8;i++) r._u16[i]=a._u16[i]|v; return r; }
+static inline u128 spu_orbi_ref(u128 a, int32_t imm)  { u128 r; uint8_t  v=(uint8_t)imm;  for(int i=0;i<16;i++) r._u8[i]=a._u8[i]|v;   return r; }
+static inline u128 spu_xorhi_ref(u128 a, int32_t imm) { u128 r; uint16_t v=(uint16_t)imm; for(int i=0;i<8;i++) r._u16[i]=a._u16[i]^v; return r; }
+#if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+static inline u128 spu_andhi(u128 a, int32_t imm) { return spu__st(vreinterpretq_u32_u16(vandq_u16(vreinterpretq_u16_u32(spu__ld(a)), vdupq_n_u16((uint16_t)imm)))); }
+static inline u128 spu_andbi(u128 a, int32_t imm) { return spu__st(vreinterpretq_u32_u8(vandq_u8(vreinterpretq_u8_u32(spu__ld(a)), vdupq_n_u8((uint8_t)imm)))); }
+static inline u128 spu_orhi(u128 a, int32_t imm)  { return spu__st(vreinterpretq_u32_u16(vorrq_u16(vreinterpretq_u16_u32(spu__ld(a)), vdupq_n_u16((uint16_t)imm)))); }
+static inline u128 spu_orbi(u128 a, int32_t imm)  { return spu__st(vreinterpretq_u32_u8(vorrq_u8(vreinterpretq_u8_u32(spu__ld(a)), vdupq_n_u8((uint8_t)imm)))); }
+static inline u128 spu_xorhi(u128 a, int32_t imm) { return spu__st(vreinterpretq_u32_u16(veorq_u16(vreinterpretq_u16_u32(spu__ld(a)), vdupq_n_u16((uint16_t)imm)))); }
+#elif defined(__SSE4_1__) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+static inline u128 spu_andhi(u128 a, int32_t imm) { return spu__iv(_mm_and_si128(spu__vi(a), _mm_set1_epi16((short)imm))); }
+static inline u128 spu_andbi(u128 a, int32_t imm) { return spu__iv(_mm_and_si128(spu__vi(a), _mm_set1_epi8((char)imm))); }
+static inline u128 spu_orhi(u128 a, int32_t imm)  { return spu__iv(_mm_or_si128(spu__vi(a), _mm_set1_epi16((short)imm))); }
+static inline u128 spu_orbi(u128 a, int32_t imm)  { return spu__iv(_mm_or_si128(spu__vi(a), _mm_set1_epi8((char)imm))); }
+static inline u128 spu_xorhi(u128 a, int32_t imm) { return spu__iv(_mm_xor_si128(spu__vi(a), _mm_set1_epi16((short)imm))); }
+#else
+static inline u128 spu_andhi(u128 a, int32_t imm) { return spu_andhi_ref(a, imm); }
+static inline u128 spu_andbi(u128 a, int32_t imm) { return spu_andbi_ref(a, imm); }
+static inline u128 spu_orhi(u128 a, int32_t imm)  { return spu_orhi_ref(a, imm); }
+static inline u128 spu_orbi(u128 a, int32_t imm)  { return spu_orbi_ref(a, imm); }
+static inline u128 spu_xorhi(u128 a, int32_t imm) { return spu_xorhi_ref(a, imm); }
+#endif
 
 /* ---- Phase 3: borrow-generate extended ---- */
 static inline u128 spu_bgx_ref(u128 a, u128 b, u128 t) {
@@ -1736,7 +1755,14 @@ static inline u128 spu_il(int32_t imm)   { return spu_splat_u32((uint32_t)imm); 
 static inline u128 spu_ila(uint32_t i18) { return spu_splat_u32(i18 & 0x3FFFF); }
 static inline u128 spu_ilh(uint16_t imm) { return spu_splat_u16(imm); }
 static inline u128 spu_ilhu(uint16_t imm){ return spu_splat_u32((uint32_t)imm << 16); }
-static inline u128 spu_iohl(u128 a, uint16_t imm){ u128 r; for(int i=0;i<4;i++) r._u32[i]=a._u32[i]|(uint32_t)imm; return r; }
+static inline u128 spu_iohl_ref(u128 a, uint16_t imm){ u128 r; for(int i=0;i<4;i++) r._u32[i]=a._u32[i]|(uint32_t)imm; return r; }
+#if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+static inline u128 spu_iohl(u128 a, uint16_t imm) { return spu__st(vorrq_u32(spu__ld(a), vdupq_n_u32((uint32_t)imm))); }
+#elif defined(__SSE4_1__) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+static inline u128 spu_iohl(u128 a, uint16_t imm) { return spu__iv(_mm_or_si128(spu__vi(a), _mm_set1_epi32((int)(uint32_t)imm))); }
+#else
+static inline u128 spu_iohl(u128 a, uint16_t imm) { return spu_iohl_ref(a, imm); }
+#endif
 
 #ifdef __cplusplus
 }
