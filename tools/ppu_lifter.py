@@ -144,10 +144,22 @@ void     ppu_resv_line_note(uint64_t addr);
  * windows, the gcm ref-poll word, the end of the mapping -- still goes there,
  * so the result is the same, just without the call. */
 #include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__SSE4_1__)
+#include <smmintrin.h>
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif
 extern uint8_t* vm_base;
+#if defined(__GNUC__) || defined(__clang__)
+#  define PPU_ACC_INL  static inline __attribute__((always_inline))
+#  define PPU_ACC_COLD static __attribute__((noinline, cold, unused))
+#else
+#  define PPU_ACC_INL  static inline
+#  define PPU_ACC_COLD static
+#endif
 /* Raw (guest byte order) accesses for the byte-reversed and vector forms:
  * aligned ones single-copy atomic, as on Cell -- the same rule as
  * runtime/memory/guest_mem_atomic.h, which the generated code cannot include. */
@@ -157,65 +169,156 @@ extern uint8_t* vm_base;
 #define VM_RAW_ST(T, ea, val) do { uint8_t* _p = vm_base + (uint32_t)(ea); T _v = (val); \
     if (!((uintptr_t)_p & (sizeof(T) - 1))) __atomic_store_n((T*)_p, _v, __ATOMIC_RELAXED); \
     else memcpy(_p, &_v, sizeof(T)); } while (0)
-static inline void vm_raw_ld16(void* dst, uint64_t ea) {   /* quadword-aligned */
+/* Wide 16-byte vector load/store (inspired by undecuple/loom patch 2245): avoids
+ * the 2x8-byte store-to-load forwarding stall when the next VMX op reads 16 bytes. */
+PPU_ACC_INL void vm_raw_ld16(void* dst, uint64_t ea) {   /* quadword-aligned */
+#if defined(__aarch64__)
+    vst1q_u8((uint8_t*)dst, vld1q_u8(vm_base + (uint32_t)ea));
+#elif defined(__SSE4_1__)
+    _mm_storeu_si128((__m128i*)dst, _mm_loadu_si128((const __m128i*)(vm_base + (uint32_t)ea)));
+#else
     uint64_t lo = VM_RAW_LD(uint64_t, ea), hi = VM_RAW_LD(uint64_t, ea + 8);
-    memcpy(dst, &lo, 8); memcpy((uint8_t*)dst + 8, &hi, 8); }
-static inline void vm_raw_st16(uint64_t ea, const void* src) {
+    memcpy(dst, &lo, 8); memcpy((uint8_t*)dst + 8, &hi, 8);
+#endif
+}
+PPU_ACC_INL void vm_raw_st16(uint64_t ea, const void* src) {
+#if defined(__aarch64__)
+    vst1q_u8(vm_base + (uint32_t)ea, vld1q_u8((const uint8_t*)src));
+#elif defined(__SSE4_1__)
+    _mm_storeu_si128((__m128i*)(vm_base + (uint32_t)ea), _mm_loadu_si128((const __m128i*)src));
+#else
     uint64_t lo, hi; memcpy(&lo, src, 8); memcpy(&hi, (const uint8_t*)src + 8, 8);
-    VM_RAW_ST(uint64_t, ea, lo); VM_RAW_ST(uint64_t, ea + 8, hi); }
+    VM_RAW_ST(uint64_t, ea, lo); VM_RAW_ST(uint64_t, ea + 8, hi);
+#endif
+}
 extern int      vm_inline_ok;
 extern uint32_t ppu_vm_size;
 extern uint32_t ppu_hle_inject_base;
 #ifdef __cplusplus
 }
 #endif
-static inline int vm_inl_ok(uint32_t ea, uint32_t n)
+PPU_ACC_COLD uint8_t  ppu_ld8_slow (uint64_t a) { return vm_read8(a); }
+PPU_ACC_COLD uint16_t ppu_ld16_slow(uint64_t a) { return vm_read16(a); }
+PPU_ACC_COLD uint32_t ppu_ld32_slow(uint64_t a) { return vm_read32(a); }
+PPU_ACC_COLD uint64_t ppu_ld64_slow(uint64_t a) { return vm_read64(a); }
+PPU_ACC_INL int vm_inl_ok(uint32_t ea, uint32_t n)
 {
     return __builtin_expect(vm_inline_ok, 1) && ea >= 0x10000u && ea < 0xE0000000u &&
            ea != ppu_hle_inject_base + 0x2008u &&
            (ppu_vm_size == 0 || (uint64_t)ea + n <= ppu_vm_size);
 }
-static inline uint8_t vm_read8_inl(uint64_t a)
+PPU_ACC_INL uint8_t vm_read8_inl(uint64_t a)
 {
     const uint32_t ea = (uint32_t)a;
-    if (vm_inl_ok(ea, 1)) return __atomic_load_n(vm_base + ea, __ATOMIC_RELAXED);
-    return vm_read8(a);
+    if (__builtin_expect(vm_inl_ok(ea, 1), 1)) return __atomic_load_n(vm_base + ea, __ATOMIC_RELAXED);
+    return ppu_ld8_slow(a);
 }
-static inline uint16_t vm_read16_inl(uint64_t a)
+PPU_ACC_INL uint16_t vm_read16_inl(uint64_t a)
 {
     const uint32_t ea = (uint32_t)a;
-    if (vm_inl_ok(ea, 2)) {   /* aligned: single-copy atomic, as on Cell */
+    if (__builtin_expect(vm_inl_ok(ea, 2), 1)) {   /* aligned: single-copy atomic, as on Cell */
         uint16_t v;
         if (!(ea & 1u)) v = __atomic_load_n((const uint16_t*)(vm_base + ea), __ATOMIC_RELAXED);
         else memcpy(&v, vm_base + ea, 2);
         return __builtin_bswap16(v); }
-    return vm_read16(a);
+    return ppu_ld16_slow(a);
 }
-static inline uint32_t vm_read32_inl(uint64_t a)
+PPU_ACC_INL uint32_t vm_read32_inl(uint64_t a)
 {
     const uint32_t ea = (uint32_t)a;
-    if (vm_inl_ok(ea, 4)) {   /* aligned: single-copy atomic, as on Cell */
+    if (__builtin_expect(vm_inl_ok(ea, 4), 1)) {   /* aligned: single-copy atomic, as on Cell */
         uint32_t v;
         if (!(ea & 3u)) v = __atomic_load_n((const uint32_t*)(vm_base + ea), __ATOMIC_RELAXED);
         else memcpy(&v, vm_base + ea, 4);
         return __builtin_bswap32(v); }
-    return vm_read32(a);
+    return ppu_ld32_slow(a);
 }
-static inline uint64_t vm_read64_inl(uint64_t a)
+PPU_ACC_INL uint64_t vm_read64_inl(uint64_t a)
 {
     const uint32_t ea = (uint32_t)a;
-    if (vm_inl_ok(ea, 8)) {   /* aligned: single-copy atomic, as on Cell */
+    if (__builtin_expect(vm_inl_ok(ea, 8), 1)) {   /* aligned: single-copy atomic, as on Cell */
         uint64_t v;
         if (!(ea & 7u)) v = __atomic_load_n((const uint64_t*)(vm_base + ea), __ATOMIC_RELAXED);
         else memcpy(&v, vm_base + ea, 8);
         return __builtin_bswap64(v); }
-    return vm_read64(a);
+    return ppu_ld64_slow(a);
 }
 #ifndef PPU_NO_INLINE_LOADS
 #define vm_read8(a)  vm_read8_inl(a)
 #define vm_read16(a) vm_read16_inl(a)
 #define vm_read32(a) vm_read32_inl(a)
 #define vm_read64(a) vm_read64_inl(a)
+#endif
+
+/* Inline guest-store fast paths. The out-of-line vm_write* paid a call, the
+ * write-watch hook (itself not inlined) and two calls to spu_coh_is_reserved
+ * per store: about a third of inFamous 2's main thread on a phone. The inline
+ * form does the same thing for the ordinary case -- the plain store, then the
+ * store-then-recheck of the SPU reservation bitmap (spu_coherency.c) -- and
+ * leaves every special case to the out-of-line function: a memory diagnostic
+ * armed, the null page, the raw-SPU registers and the end of the mapping
+ * (vm_inl_ok), the SPU_ATOM_EA store log and the null-pointer sweep. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern uint32_t      g_barrier_sync_watch;
+extern uint32_t      g_null_sweep_hi;
+extern int           s_coh_armed;
+extern unsigned char s_coh_bitmap[];
+void vm_store_coh_locked(uint32_t ea, const void* src, uint32_t n);
+void vm_store_coh_after(uint32_t ea, uint32_t n);
+#ifdef __cplusplus
+}
+#endif
+PPU_ACC_COLD void ppu_st8_slow (uint64_t a, uint8_t  v) { vm_write8(a, v); }
+PPU_ACC_COLD void ppu_st16_slow(uint64_t a, uint16_t v) { vm_write16(a, v); }
+PPU_ACC_COLD void ppu_st32_slow(uint64_t a, uint32_t v) { vm_write32(a, v); }
+PPU_ACC_COLD void ppu_st64_slow(uint64_t a, uint64_t v) { vm_write64(a, v); }
+PPU_ACC_INL int vm_st_ok(uint32_t ea, uint32_t n)
+{
+    return vm_inl_ok(ea, n) && __builtin_expect(!(g_barrier_sync_watch | g_null_sweep_hi), 1);
+}
+PPU_ACC_INL int vm_coh_reserved(uint32_t ea)
+{
+    if (!__atomic_load_n(&s_coh_armed, __ATOMIC_ACQUIRE)) return 0;
+    const uint32_t line = ea >> 7;
+    return (__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_RELAXED) >> (line & 7)) & 1u;
+}
+#define VM_ST_INL(T, ea, raw) do { \
+    T _r = (raw); \
+    if (__builtin_expect(vm_coh_reserved(ea), 0)) { vm_store_coh_locked(ea, &_r, sizeof(T)); break; } \
+    VM_RAW_ST(T, ea, _r); \
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* store, then re-check */ \
+    if (__builtin_expect(vm_coh_reserved(ea), 0)) vm_store_coh_after(ea, sizeof(T)); } while (0)
+PPU_ACC_INL void vm_write8_inl(uint64_t a, uint8_t v)
+{
+    const uint32_t ea = (uint32_t)a;
+    if (__builtin_expect(vm_st_ok(ea, 1), 1)) { VM_ST_INL(uint8_t, ea, v); return; }
+    ppu_st8_slow(a, v);
+}
+PPU_ACC_INL void vm_write16_inl(uint64_t a, uint16_t v)
+{
+    const uint32_t ea = (uint32_t)a;
+    if (__builtin_expect(vm_st_ok(ea, 2), 1)) { VM_ST_INL(uint16_t, ea, __builtin_bswap16(v)); return; }
+    ppu_st16_slow(a, v);
+}
+PPU_ACC_INL void vm_write32_inl(uint64_t a, uint32_t v)
+{
+    const uint32_t ea = (uint32_t)a;
+    if (__builtin_expect(vm_st_ok(ea, 4), 1)) { VM_ST_INL(uint32_t, ea, __builtin_bswap32(v)); return; }
+    ppu_st32_slow(a, v);
+}
+PPU_ACC_INL void vm_write64_inl(uint64_t a, uint64_t v)
+{
+    const uint32_t ea = (uint32_t)a;
+    if (__builtin_expect(vm_st_ok(ea, 8), 1)) { VM_ST_INL(uint64_t, ea, __builtin_bswap64(v)); return; }
+    ppu_st64_slow(a, v);
+}
+#if !defined(PPU_NO_INLINE_LOADS) && !defined(PPU_NO_INLINE_STORES)
+#define vm_write8(a, v)  vm_write8_inl(a, v)
+#define vm_write16(a, v) vm_write16_inl(a, v)
+#define vm_write32(a, v) vm_write32_inl(a, v)
+#define vm_write64(a, v) vm_write64_inl(a, v)
 #endif
 
 /* Syscall handler */
@@ -303,10 +406,12 @@ static inline double ppu_fp_default_qnan(void)
 }
 static inline double ppu_fp_bin(double a, double b, double r)
 {
+    /* NaN-first check (from undecuple/loom patch 1163): any NaN operand produces a NaN result,
+     * so a numeric result needs only one compare instead of three. Bit-identical. */
+    if (__builtin_expect(r == r, 1)) return r;
     if (a != a) return ppu_fp_quiet(a);
     if (b != b) return ppu_fp_quiet(b);
-    if (r != r) return ppu_fp_default_qnan();
-    return r;
+    return ppu_fp_default_qnan();
 }
 static inline double ppu_fadd(double a, double b) { return ppu_fp_bin(a, b, a + b); }
 static inline double ppu_fsub(double a, double b) { return ppu_fp_bin(a, b, a - b); }
@@ -316,12 +421,12 @@ static inline double ppu_fdiv(double a, double b) { return ppu_fp_bin(a, b, a / 
  * NaN priority: FRA, FRB, FRC (negations never apply to propagated NaNs). */
 static inline double ppu_fmadd_core(double a, double c, double b, int neg_b, int neg_res)
 {
+    double r = fma(a, c, neg_b ? -b : b);
+    if (__builtin_expect(r == r, 1)) return neg_res ? -r : r;
     if (a != a) return ppu_fp_quiet(a);
     if (b != b) return ppu_fp_quiet(b);
     if (c != c) return ppu_fp_quiet(c);
-    double r = fma(a, c, neg_b ? -b : b);
-    if (r != r) return ppu_fp_default_qnan();
-    return neg_res ? -r : r;
+    return ppu_fp_default_qnan();
 }
 /* Round to single: the result must be representable in single format, NaNs
  * included -- their payload is truncated to the single fraction (as RPCS3). */
@@ -333,14 +438,98 @@ static inline double ppu_fp_single(double r)
  * payload truncated to the single fraction. Explicit, not host conversion. */
 static inline double ppu_frsp(double b)
 {
-    if (b != b) {
-        double q = ppu_fp_quiet(b);
-        uint64_t u; memcpy(&u, &q, 8);
-        u &= ~((1ull << 29) - 1);
-        memcpy(&q, &u, 8);
-        return q;
+    if (__builtin_expect(b == b, 1)) return (double)(float)b;
+    double q = ppu_fp_quiet(b);
+    uint64_t u; memcpy(&u, &q, 8);
+    u &= ~((1ull << 29) - 1);
+    memcpy(&q, &u, 8);
+    return q;
+}
+/* PPU_FP_AUDIT (a diagnostic build, -DPPU_FP_AUDIT) counts, per helper, how
+ * often the exact result differs from the plain C conversion it replaced;
+ * the runtime prints the counters (runtime/host/host_posix.c). */
+#ifndef PPU_FP_AUDIT_INC
+#ifdef PPU_FP_AUDIT
+#ifdef __cplusplus
+extern "C" uint64_t ppu_fp_audit[16];
+#else
+extern uint64_t ppu_fp_audit[16];
+#endif
+#define PPU_FP_AUDIT_INC(i) __atomic_fetch_add(&ppu_fp_audit[i], 1, __ATOMIC_RELAXED)
+#else
+#define PPU_FP_AUDIT_INC(i) ((void)0)
+#endif
+#endif
+/* stfs/stfsx/stfsu/stfsux (Book I 4.6.3, "Floating-Point Store Single"): the
+ * word is SELECTED from the double's bits, never rounded. A value already in
+ * single format stores the same as a C (float) cast, but a double-precision
+ * result (fmadd, fdiv, lfd'd data) loses its extra fraction bits by
+ * TRUNCATION (RPCS3's interpreter rounds with a cast here; the ISA does
+ * not). Above the single range the result is undefined in the ISA and we
+ * store the signed infinity RPCS3 does. Doubles in the single denormal range are
+ * denormalised by shifting; below that the ISA leaves the result undefined
+ * and the shift leaves a signed zero. */
+static inline uint32_t ppu_stfs_bits(double v)
+{
+    uint64_t b; memcpy(&b, &v, 8);
+    uint32_t e = (uint32_t)(b >> 52) & 0x7FFu, w;
+    if (e > 1150u && e != 2047u) {
+        /* Beyond the single range the ISA leaves the result undefined;
+         * store the signed infinity a conversion gives (as RPCS3). */
+        w = ((uint32_t)(b >> 32) & 0x80000000u) | 0x7F800000u;
+    } else if (e > 896u || (b << 1) == 0) {
+        w = (uint32_t)((b >> 32) & 0xC0000000u) | (uint32_t)((b >> 29) & 0x3FFFFFFFu);
+    } else {
+        w = (uint32_t)(b >> 32) & 0x80000000u;
+        if (e >= 874u) {
+            uint64_t frac = (b & 0x000FFFFFFFFFFFFFull) | (1ull << 52);
+            frac >>= (897u - e);
+            w |= (uint32_t)(frac >> 29) & 0x007FFFFFu;
+        }
     }
-    return (double)(float)b;
+#ifdef PPU_FP_AUDIT
+    { float f = (float)v; uint32_t c; memcpy(&c, &f, 4);
+      PPU_FP_AUDIT_INC(0); if (c != w) PPU_FP_AUDIT_INC(1); }
+#endif
+    return w;
+}
+/* lfs/lfsx/lfsu/lfsux: single -> double is exact for every number, but a C
+ * conversion QUIETS a signalling NaN (and raises invalid); the PPC copies the
+ * NaN's bits: sign, all-ones exponent, fraction << 29. */
+static inline double ppu_lfs_val(uint32_t w)
+{
+    double d;
+    if ((w & 0x7FFFFFFFu) > 0x7F800000u) {
+        uint64_t b = ((uint64_t)(w & 0x80000000u) << 32) | 0x7FF0000000000000ull |
+                     ((uint64_t)(w & 0x007FFFFFu) << 29);
+        memcpy(&d, &b, 8);
+#ifdef PPU_FP_AUDIT
+        PPU_FP_AUDIT_INC(3); if (!(w & 0x00400000u)) PPU_FP_AUDIT_INC(2);
+#endif
+        return d;
+    }
+    float f; memcpy(&f, &w, 4);
+    return (double)f;
+}
+/* fsqrt/frsqrte: a NaN input propagates quieted; an invalid operation
+ * (negative non-zero input) gives the default +QNaN, not x86's negative one. */
+static inline double ppu_fsqrt(double b)
+{
+    if (b != b) return ppu_fp_quiet(b);
+    double r = sqrt(b);
+#ifdef PPU_FP_AUDIT
+    if (r != r) { uint64_t u; memcpy(&u, &r, 8); PPU_FP_AUDIT_INC(4); if (u != 0x7FF8000000000000ULL) PPU_FP_AUDIT_INC(5); }
+#endif
+    return r != r ? ppu_fp_default_qnan() : r;
+}
+static inline double ppu_frsqrte(double b)
+{
+    if (b != b) return ppu_fp_quiet(b);
+    double r = 1.0 / sqrt(b);
+#ifdef PPU_FP_AUDIT
+    if (r != r) { uint64_t u; memcpy(&u, &r, 8); PPU_FP_AUDIT_INC(4); if (u != 0x7FF8000000000000ULL) PPU_FP_AUDIT_INC(5); }
+#endif
+    return r != r ? ppu_fp_default_qnan() : r;
 }
 /* FPSCR (Book I 4.2.2), big-endian bit n = 1u << (31 - n). FEX (1) and VX (2)
  * are summaries and never written directly: VX = OR of the VX* bits (7-12,
@@ -393,18 +582,42 @@ static inline uint32_t ppu_vbswap32(uint32_t x) {
     return (x >> 24) | ((x >> 8) & 0xFF00u) | ((x << 8) & 0xFF0000u) | (x << 24);
 }
 static inline void ppu_vldf4(const void* v, float o[4]) {
+#if defined(__aarch64__)
+    vst1q_u8((uint8_t*)o, vrev32q_u8(vld1q_u8((const uint8_t*)v))); return;
+#elif defined(__SSE4_1__)
+    _mm_storeu_si128((__m128i*)o, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)v),
+        _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12))); return;
+#endif
     const uint8_t* p = (const uint8_t*)v;
     for (int i = 0; i < 4; i++) { uint32_t b; memcpy(&b, p + i*4, 4); b = ppu_vbswap32(b); memcpy(&o[i], &b, 4); }
 }
 static inline void ppu_vstf4(void* v, const float in[4]) {
+#if defined(__aarch64__)
+    vst1q_u8((uint8_t*)v, vrev32q_u8(vld1q_u8((const uint8_t*)in))); return;
+#elif defined(__SSE4_1__)
+    _mm_storeu_si128((__m128i*)v, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)in),
+        _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12))); return;
+#endif
     uint8_t* p = (uint8_t*)v;
     for (int i = 0; i < 4; i++) { uint32_t b; memcpy(&b, &in[i], 4); b = ppu_vbswap32(b); memcpy(p + i*4, &b, 4); }
 }
 static inline void ppu_vldu4(const void* v, uint32_t o[4]) {
+#if defined(__aarch64__)
+    vst1q_u8((uint8_t*)o, vrev32q_u8(vld1q_u8((const uint8_t*)v))); return;
+#elif defined(__SSE4_1__)
+    _mm_storeu_si128((__m128i*)o, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)v),
+        _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12))); return;
+#endif
     const uint8_t* p = (const uint8_t*)v;
     for (int i = 0; i < 4; i++) { uint32_t b; memcpy(&b, p + i*4, 4); o[i] = ppu_vbswap32(b); }
 }
 static inline void ppu_vstu4(void* v, const uint32_t in[4]) {
+#if defined(__aarch64__)
+    vst1q_u8((uint8_t*)v, vrev32q_u8(vld1q_u8((const uint8_t*)in))); return;
+#elif defined(__SSE4_1__)
+    _mm_storeu_si128((__m128i*)v, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)in),
+        _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12))); return;
+#endif
     uint8_t* p = (uint8_t*)v;
     for (int i = 0; i < 4; i++) { uint32_t b = ppu_vbswap32(in[i]); memcpy(p + i*4, &b, 4); }
 }
@@ -810,7 +1023,9 @@ _MAX_MID_TAIL = 0x6000
 
 def _last_line_is_terminator(body_lines: list[str]) -> bool:
     """True if the function's last instruction is an unconditional terminator
-    (return / internal goto / direct call / syscall / unconditional tail-call)."""
+    (return / internal goto / direct call / unconditional tail-call). A syscall is
+    not one: `sc` returns to the next instruction, so a function that ends in `sc`
+    must fall through to it."""
     for line in reversed(body_lines):
         s = line.strip()
         if not s or s.endswith(":") or s.startswith("loc_") and s.endswith(": ;"):
@@ -825,7 +1040,7 @@ def _last_line_is_terminator(body_lines: list[str]) -> bool:
         if t.startswith("if ("):
             return False
         return (t.startswith("return") or "goto " in t or
-                t.startswith("func_") or t.startswith("lv2_syscall") or
+                t.startswith("func_") or
                 "{ func_" in t or t.startswith("{ g_trampoline_fn"))
     return False
 
@@ -1261,7 +1476,8 @@ class PPULifter:
         "vupkhsb": ("up", "vmx_vupksb", 0), "vupklsb": ("up", "vmx_vupksb", 1),
         "vupkhsh": ("up", "vmx_vupksh", 0), "vupklsh": ("up", "vmx_vupksh", 1),
         **{m: "cmp" for m in ("vcmpequb vcmpequh vcmpequw vcmpgtub vcmpgtuh vcmpgtuw vcmpgtsb "
-                              "vcmpgtsh vcmpgtsw vcmpeqfp vcmpgefp vcmpgtfp vcmpbfp").split()},
+                              "vcmpgtsh vcmpgtsw").split()},
+        **{m: "cmpF" for m in "vcmpeqfp vcmpgefp vcmpgtfp vcmpbfp".split()},
     }
 
     # Opcode-4 names by XO (from PowerISA / RPCS3 PPUOpcodes.h); the router keys
@@ -1295,11 +1511,13 @@ class PPULifter:
         if form == "bF":   return f"{fn}({D}, {B}, ctx->vscr);"
         if form == "u":    return f"{fn}({D}, {B}, {va});"
         if form == "uS":   return f"{fn}({D}, {B}, {va}, &ctx->vscr);"
-        if form == "cmp":
+        if form in ("cmp", "cmpF"):
+            # cmpF: float compares also take VSCR (NJ flushes denormal operands)
+            args = f"{D}, {A}, {B}" + (", ctx->vscr" if form == "cmpF" else "")
             if (raw >> 10) & 1:   # record form: CR6 = [all, 0, none, 0]
-                return (f"{{ uint32_t _c6 = {fn}({D}, {A}, {B}); "
+                return (f"{{ uint32_t _c6 = {fn}({args}); "
                         f"ctx->cr = (ctx->cr & ~0xF0u) | (_c6 << 4); }}")
-            return f"(void){fn}({D}, {A}, {B});"
+            return f"(void){fn}({args});"
         return None
 
     def _translate_xo_base(self, insn: Instruction, func: LiftedFunction) -> str:
@@ -1764,14 +1982,14 @@ class PPULifter:
             frd, ra_i, rb_i = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
             single = mn in ("lfsx", "lfsux")
             if mn.endswith("ux") and ra_i != "0":
-                body = (f"uint32_t tmp = vm_read32(ea); float ftmp; memcpy(&ftmp, &tmp, 4); ctx->fpr[{frd}] = ftmp;"
+                body = (f"ctx->fpr[{frd}] = ppu_lfs_val(vm_read32(ea));"
                         if single else
                         f"uint64_t tmp = vm_read64(ea); memcpy(&ctx->fpr[{frd}], &tmp, 8);")
                 return (f"{{ uint64_t ea = ctx->gpr[{ra_i}] + ctx->gpr[{rb_i}]; "
                         f"{body} ctx->gpr[{ra_i}] = ea; }}")
             ea = f"(ctx->gpr[{ra_i}] + ctx->gpr[{rb_i}])" if ra_i != "0" else f"ctx->gpr[{rb_i}]"
             if single:
-                return f"{{ uint32_t tmp = vm_read32({ea}); float ftmp; memcpy(&ftmp, &tmp, 4); ctx->fpr[{frd}] = ftmp; }}"
+                return f"ctx->fpr[{frd}] = ppu_lfs_val(vm_read32({ea}));"
             else:
                 return f"{{ uint64_t tmp = vm_read64({ea}); memcpy(&ctx->fpr[{frd}], &tmp, 8); }}"
 
@@ -1780,14 +1998,14 @@ class PPULifter:
             # stfdx also contains 's' -- match single explicitly [fork eb5451b3]
             single = mn in ("stfsx", "stfsux")
             if mn.endswith("ux") and ra_i != "0":
-                body = (f"float ftmp = (float)ctx->fpr[{frs}]; uint32_t tmp; memcpy(&tmp, &ftmp, 4); vm_write32(ea, tmp);"
+                body = (f"vm_write32(ea, ppu_stfs_bits(ctx->fpr[{frs}]));"
                         if single else
                         f"uint64_t tmp; memcpy(&tmp, &ctx->fpr[{frs}], 8); vm_write64(ea, tmp);")
                 return (f"{{ uint64_t ea = ctx->gpr[{ra_i}] + ctx->gpr[{rb_i}]; "
                         f"{body} ctx->gpr[{ra_i}] = ea; }}")
             ea = f"(ctx->gpr[{ra_i}] + ctx->gpr[{rb_i}])" if ra_i != "0" else f"ctx->gpr[{rb_i}]"
             if single:
-                return f"{{ float ftmp = (float)ctx->fpr[{frs}]; uint32_t tmp; memcpy(&tmp, &ftmp, 4); vm_write32({ea}, tmp); }}"
+                return f"vm_write32({ea}, ppu_stfs_bits(ctx->fpr[{frs}]));"
             else:
                 return f"{{ uint64_t tmp; memcpy(&tmp, &ctx->fpr[{frs}], 8); vm_write64({ea}, tmp); }}"
 
@@ -2146,8 +2364,7 @@ class PPULifter:
             disp, base = _disp_base(ops[1])
             if disp is not None:
                 if mn in ("lfs", "lfsu"):
-                    line = (f"{{ uint32_t tmp = vm_read32(ctx->gpr[{base}] + {disp}); "
-                            f"float ftmp; memcpy(&ftmp, &tmp, 4); ctx->fpr[{frd}] = ftmp; }}")
+                    line = f"ctx->fpr[{frd}] = ppu_lfs_val(vm_read32(ctx->gpr[{base}] + {disp}));"
                 else:
                     line = (f"{{ uint64_t tmp = vm_read64(ctx->gpr[{base}] + {disp}); "
                             f"memcpy(&ctx->fpr[{frd}], &tmp, 8); }}")
@@ -2165,8 +2382,7 @@ class PPULifter:
                 # store, corrupting the double (breaks fctidz+stfd+ld float->GPR
                 # idioms and any stored double). [ps3recomp fork JonathanDC64 eb5451b3]
                 if mn in ("stfs", "stfsu"):
-                    line = (f"{{ float ftmp = (float)ctx->fpr[{frs}]; uint32_t tmp; "
-                            f"memcpy(&tmp, &ftmp, 4); vm_write32(ctx->gpr[{base}] + {disp}, tmp); }}")
+                    line = f"vm_write32(ctx->gpr[{base}] + {disp}, ppu_stfs_bits(ctx->fpr[{frs}]));"
                 else:
                     line = (f"{{ uint64_t tmp; memcpy(&tmp, &ctx->fpr[{frs}], 8); "
                             f"vm_write64(ctx->gpr[{base}] + {disp}, tmp); }}")
@@ -2273,15 +2489,15 @@ class PPULifter:
             frd = _reg_idx(ops[0])
             frb = _reg_idx(ops[1])
             if mn_base.endswith("s"):
-                return f"ctx->fpr[{frd}] = (double)(float)sqrt(ctx->fpr[{frb}]);"
-            return f"ctx->fpr[{frd}] = sqrt(ctx->fpr[{frb}]);"
+                return f"ctx->fpr[{frd}] = ppu_frsp(ppu_fsqrt(ctx->fpr[{frb}]));"
+            return f"ctx->fpr[{frd}] = ppu_fsqrt(ctx->fpr[{frb}]);"
 
         if mn_base in ("frsqrte", "frsqrtes"):
             frd = _reg_idx(ops[0])
             frb = _reg_idx(ops[1])
             if mn_base == "frsqrtes":
-                return f"ctx->fpr[{frd}] = (double)(float)(1.0 / sqrt(ctx->fpr[{frb}]));"
-            return f"ctx->fpr[{frd}] = 1.0 / sqrt(ctx->fpr[{frb}]);"
+                return f"ctx->fpr[{frd}] = ppu_frsp(ppu_frsqrte(ctx->fpr[{frb}]));"
+            return f"ctx->fpr[{frd}] = ppu_frsqrte(ctx->fpr[{frb}]);"
 
         if mn_base in ("fre", "fres"):
             frd = _reg_idx(ops[0])
@@ -4191,9 +4407,41 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
                         pass
         def _ends_block(x):     # a branch that does not return to the next insn
             return x.mnemonic.startswith('b') and x.mnemonic not in ('bl', 'bctrl', 'blrl')
+        # An epilogue that ends in a TAIL CALL leaves the function exactly as
+        # one that ends in `blr` does, and restores the same registers on the
+        # way out. inFAMOUS 2 func_000B9BD0 loads its table base register in
+        # the prologue (`lwz r30,-0x7E90(r2)`), has an early exit `ld r30,
+        # 0xE0(r1); ...; b 0xB8570`, and dispatches 19 instructions later
+        # through `lwz r11,-0x7F80(r30)`: the restore read as r30's nearest
+        # definition, no base resolved, and the switch lifted to an unresolved
+        # indirect call. A `b` leaves the function when it goes back past the
+        # function's entry, or forward past the dispatcher to another
+        # function's entry. Both need the real entries: without func_starts
+        # the scan is bounded by the nearest `blr`, which an early return puts
+        # in the middle of a function, so only `blr` is trusted there.
+        _lo_addr = all_insns[_scan_lo(i)].addr if func_starts else 0
+        _hi_addr = all_insns[i].addr
+        def _leaves(x):
+            if x.mnemonic == 'blr':
+                return True
+            if x.mnemonic != 'b' or not func_starts:
+                return False
+            last = x.operands.split(',')[-1].strip()
+            if not last.startswith('0x'):
+                return False
+            try:
+                t = int(last, 16)
+            except ValueError:
+                return False
+            if t < _lo_addr:
+                return True
+            if t > _hi_addr and func_starts:
+                k2 = _bisect.bisect_left(func_starts, t)
+                return k2 < len(func_starts) and func_starts[k2] == t
+            return False
         out, k = [], len(seg) - 1
         while k >= 0:
-            if seg[k].mnemonic == 'blr':
+            if _leaves(seg[k]):
                 # back to the block's first insn: a branch target, or the insn
                 # right after another branch (fallthrough entry)
                 while k > 0 and seg[k].addr not in targets and not _ends_block(seg[k - 1]):
