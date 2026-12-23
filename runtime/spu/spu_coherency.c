@@ -507,10 +507,119 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
     }
 }
 
+/* ---------------------------------------------------------------------------
+ * Line watch (spu_coherency.h): PPU waits for an SPU write.
+ * -----------------------------------------------------------------------*/
+#ifndef _WIN32
+#include <errno.h>
+#include <pthread.h>
+#include <time.h>
+#define LW_SLOTS 8
+typedef struct { _Atomic uint32_t lo, hi; _Atomic int dirty, sleeping; } lw_slot;
+static lw_slot s_lw[LW_SLOTS];
+static _Atomic int s_lw_used;                 /* slots handed out; 0 = nothing to check */
+static pthread_mutex_t s_lw_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_lw_cv;
+static _Atomic int s_lw_cv_init;
+
+/* Any writer: [ea, ea+size) was written. */
+static inline void lw_note(uint32_t ea, uint32_t size)
+{
+    const int n = atomic_load_explicit(&s_lw_used, memory_order_relaxed);
+    if (__builtin_expect(!n, 1)) return;
+    for (int i = 0; i < n; i++) {
+        const uint32_t lo = atomic_load_explicit(&s_lw[i].lo, memory_order_relaxed),
+                       hi = atomic_load_explicit(&s_lw[i].hi, memory_order_relaxed);
+        if (ea >= hi || ea + size <= lo) continue;
+        atomic_store(&s_lw[i].dirty, 1);
+        if (atomic_load(&s_lw[i].sleeping)) {
+            pthread_mutex_lock(&s_lw_mu);
+            pthread_cond_broadcast(&s_lw_cv);
+            pthread_mutex_unlock(&s_lw_mu);
+        }
+    }
+}
+
+/* For writers this file does not see: SPU DMA PUTs (a port chains this into
+ * g_spu_put_hook), a host-side replacement of an SPU job. */
+void ps3_linewatch_note(uint32_t ea, uint32_t size) { lw_note(ea, size); }
+
+int ps3_linewatch_wait(uint32_t ea, uint32_t len, uint64_t timeout_us)
+{
+    static __thread int my = -1;
+    if (my < 0) {
+        pthread_mutex_lock(&s_lw_mu);
+        if (!atomic_load(&s_lw_cv_init)) {
+#if defined(__APPLE__)
+            pthread_cond_init(&s_lw_cv, NULL);
+#else
+            pthread_condattr_t a; pthread_condattr_init(&a);
+            pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+            pthread_cond_init(&s_lw_cv, &a); pthread_condattr_destroy(&a);
+#endif
+            atomic_store(&s_lw_cv_init, 1);
+        }
+        const int n = atomic_load(&s_lw_used);
+        if (n < LW_SLOTS) { my = n; atomic_store(&s_lw_used, n + 1); }
+        pthread_mutex_unlock(&s_lw_mu);
+        if (my < 0) return -1;
+    }
+    lw_slot* s = &s_lw[my];
+    if (atomic_load(&s->lo) != ea || atomic_load(&s->hi) != ea + len) {
+        /* A new wait: arm. A write before this point is the one that can be
+         * missed; the timeout covers it. */
+        atomic_store(&s->hi, 0); atomic_store(&s->lo, ea); atomic_store(&s->hi, ea + len);
+        atomic_store(&s->dirty, 0);
+    } else if (atomic_exchange(&s->dirty, 0))
+        return 1;                              /* written since the last call */
+    if (!timeout_us) return 0;
+#if !defined(__APPLE__)
+    struct timespec dl; clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_sec += (time_t)(timeout_us / 1000000u); dl.tv_nsec += (long)(timeout_us % 1000000u) * 1000L;
+    if (dl.tv_nsec >= 1000000000L) { dl.tv_nsec -= 1000000000L; dl.tv_sec++; }
+#else
+    struct timespec rel = { (time_t)(timeout_us / 1000000u), (long)(timeout_us % 1000000u) * 1000L };
+#endif
+    pthread_mutex_lock(&s_lw_mu);
+    atomic_store(&s->sleeping, 1);
+    if (!atomic_load(&s->dirty)) {
+        /* One wait: a spurious or foreign wake-up (the condition variable is
+         * shared) returns early, and the guest re-checks and comes back. */
+#if defined(__APPLE__)
+        pthread_cond_timedwait_relative_np(&s_lw_cv, &s_lw_mu, &rel);
+#else
+        pthread_cond_timedwait(&s_lw_cv, &s_lw_mu, &dl);
+#endif
+    }
+    atomic_store(&s->sleeping, 0);
+    pthread_mutex_unlock(&s_lw_mu);
+    return atomic_exchange(&s->dirty, 0);
+}
+
+/* Send every watcher back to its guest loop (a handler is pending for it). */
+void ps3_linewatch_kick(void)
+{
+    if (!atomic_load_explicit(&s_lw_used, memory_order_relaxed)) return;
+    int any = 0;
+    for (int i = 0; i < LW_SLOTS; i++) any |= atomic_load(&s_lw[i].sleeping);
+    if (!any) return;
+    pthread_mutex_lock(&s_lw_mu);
+    pthread_cond_broadcast(&s_lw_cv);
+    pthread_mutex_unlock(&s_lw_mu);
+}
+#else
+#define lw_note(ea, size) ((void)0)
+void ps3_linewatch_kick(void) {}
+void ps3_linewatch_note(uint32_t ea, uint32_t size) { (void)ea; (void)size; }
+int ps3_linewatch_wait(uint32_t ea, uint32_t len, uint64_t timeout_us)
+{ (void)ea; (void)len; (void)timeout_us; return -1; }
+#endif
+
 static void notify_spus(uint32_t line);
 
 void spu_coh_notify_write(uint32_t ea)
 {
+    lw_note(ea & ~127u, 128);
     ppu_resv_clear(ea & ~127u, -1);
     notify_spus(ea & ~127u);
 }
@@ -518,6 +627,7 @@ void spu_coh_notify_write(uint32_t ea)
 /* A store by the current PPU thread: its own reservation survives it. */
 void spu_coh_notify_write_from_ppu(uint32_t ea)
 {
+    lw_note(ea & ~127u, 128);
     ppu_resv_clear(ea & ~127u, t_ppu_slot);
     notify_spus(ea & ~127u);
 }

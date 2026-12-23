@@ -320,6 +320,14 @@ typedef struct rsx_draw_backend {
      * be presented is. */
     void (*framegen_scene)(void* user, u32 surface);
     void (*framegen_frame)(void* user, const struct rsx_framegen_frame* frame);
+    /* Optional. Whether a pipeline whose pixel program reads its own colour
+     * targets as attachments (rsx_fp_apply_fbfetch: SubpassInput) can be
+     * built and drawn. 0: no, such a draw always gets color_snapshot's copy;
+     * 1: yes, and the engine decides when (PS3RECOMP_ENG_FBFETCH, unset = only
+     * with scaled targets); 2: yes, and unset means on -- for a backend where
+     * the copy is the expensive path (a tiler: each copy ends the render pass
+     * and reloads every attachment). Left NULL it is 1 (Metal). */
+    int  (*fbfetch)(void* user);
 } rsx_draw_backend;
 
 /* PS3_FRAMEGEN: what the engine knows about the frame it is about to present.
@@ -383,6 +391,18 @@ void rsx_draw_engine_shutdown(void);
  * SPU-built command lists bind NV4097 to another subchannel would otherwise
  * write its state into the wrong register bank. */
 void rsx_draw_engine_method(u32 method, u32 arg);
+/* count words of one incrementing packet from `method`, still in guest
+ * (big-endian) byte order at `be`: what count rsx_draw_engine_method calls
+ * would do (the FIFO walker's GCM_FAST_BURST). */
+void rsx_draw_engine_methods_be(u32 method, const u8* be, u32 count);
+/* PS3RECOMP_ENG_IDX_FAST: indexed draws the one-pass index path took, and
+ * those it handed to the general path, since start. */
+void rsx_draw_engine_idx_fast_stats(unsigned long long* taken, unsigned long long* handed_back);
+/* PS3RECOMP_ENG_IDX_FAST=2 (verify): draws taken both ways and compared, how
+ * many differed, and draws handed back that the general path then ranged
+ * without a cut (missed, not wrong). */
+void rsx_draw_engine_idx_fast_verify_stats(unsigned long long* checked, unsigned long long* mismatches,
+                                           unsigned long long* missed);
 
 /* cellGcmSetDisplayBuffer, so the flip can resolve a buffer id to a surface
  * the engine has actually rendered rather than to whatever is bound. */

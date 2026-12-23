@@ -58,6 +58,20 @@ int rsx_hlsl_to_spirv(const char* hlsl, int stage,
                       u32* words, u32 max_words, u32* out_words,
                       char* log, u32 log_size);
 
+/* Framebuffer fetch (rsx_fp_apply_fbfetch): the fragment program's
+ * `[[vk::input_attachment_index(k)]] SubpassInput` variables. glslang gives
+ * them whatever texture binding it finds free; this moves each to descriptor
+ * set `set`, binding k -- a set of their own, after the constants and the
+ * textures, holding nothing else (binding k = colour attachment k, descriptor
+ * type INPUT_ATTACHMENT). Run it after any other set/binding rewrite.
+ * *index_mask receives the attachment indices found (0: the module reads no
+ * attachment and is unchanged). Returns 0, or -1 when the module is malformed,
+ * an index is RSX_SPIRV_FBFETCH_MAX or more, or `max_words` is too small for
+ * the decorations it has to add. */
+#define RSX_SPIRV_FBFETCH_MAX 4u
+int rsx_spirv_place_input_attachments(u32* words, u32* nwords, u32 max_words,
+                                      u32 set, u32* index_mask);
+
 /* The translation cache (rsx_shader_spirv.cpp). A request is answered from
  * memory, else from PS3RECOMP_SPIRV_CACHE's directory, else by glslang. */
 typedef struct RsxSpirvCacheStats {

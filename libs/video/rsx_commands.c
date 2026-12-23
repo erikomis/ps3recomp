@@ -368,6 +368,10 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         u32 val = (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);
         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), val);
         { extern void rsx_snap_event(int which, u32 offset); rsx_snap_event(0, s_sem_off); }
+        /* A port that turned a guest poll on this label into a wait is told
+         * here (g_rsx_label_write_hook, cellGcmSys.c). */
+        { extern void (*g_rsx_label_write_hook)(u32 ea, u32 value);
+          if (g_rsx_label_write_hook) g_rsx_label_write_hook(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), val); }
         /* RSX_LABELSTAT=1: label writes per ~5 s with the last one, so an SPU
          * job spinning on a label (Edge's output ring) can be checked against
          * what the RSX side is still producing. */

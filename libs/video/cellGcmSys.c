@@ -654,6 +654,102 @@ u32 cellGcmGetFlipStatus(void)
     return s_flip_status;
 }
 
+/* ---------------------------------------------------------------------------
+ * Guest threads that wait instead of polling.
+ *
+ * A port can turn a title's usleep poll loop into a wait (g_ps3_syscall_hook).
+ * A thread asleep in such a wait does not reach ppu_gcm_pump, which is where
+ * the vblank, flip and user handlers are delivered; so whoever marks one
+ * pending calls gcm_wake_guest_waiters(), the waits return, and the guest's
+ * next pass through its loop pumps as it always did.
+ *
+ * cellGcm_ref_wait is the wait for the commonest of those loops,
+ *     while ((int)(control->ref - want) < 0) sys_timer_usleep(n);
+ * It sleeps until the walker queues a fence (the reference values it meets
+ * are published to the guest by the guest's own read of the register, see
+ * cellGcm_ref_on_poll), a handler becomes pending, or timeout_us.
+ * Returns 2 = a fence is already queued, nothing waited (publication is
+ * paced: sleep the guest's own interval); 1 = woken; 0 = timeout;
+ * -1 = not available here.
+ * -----------------------------------------------------------------------*/
+void (*g_gcm_pump_wanted_hook)(void) = 0;    /* a port's own waits: wake them */
+/* The RSX wrote a label (NV4097 back-end semaphore release, NV406E semaphore
+ * release). Guest threads poll labels with timer sleeps; a port that knows
+ * such a loop can install this and wake its waiter instead. NULL = one test
+ * per label write. Called on the RSX thread: do not block in it. */
+void (*g_rsx_label_write_hook)(u32 ea, u32 value) = 0;
+#ifndef _WIN32
+#include <errno.h>
+#include <pthread.h>
+#include "gcm_ref_queue.h"
+static gcm_refq s_refq;                                   /* tentative: defined with the walker */
+static pthread_mutex_t s_rw_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_rw_cv;
+static atomic_int s_rw_sleeping, s_rw_init, s_rw_barrier;
+#include <stdatomic.h>
+static atomic_int s_gcm_pending;                          /* tentative: defined with the pump */
+
+static void gcm_rw_wake(void)
+{
+    atomic_fetch_add(&s_rw_barrier, 1);      /* the caller's plain stores before our read of `sleeping` */
+    if (atomic_load(&s_rw_sleeping)) {
+        pthread_mutex_lock(&s_rw_mu);
+        pthread_cond_broadcast(&s_rw_cv);
+        pthread_mutex_unlock(&s_rw_mu);
+    }
+}
+
+int cellGcm_ref_wait(unsigned timeout_us)
+{
+    if (!gcm_refq_empty(&s_refq)) return 2;
+    if (!atomic_load(&s_rw_init)) {
+        pthread_mutex_lock(&s_rw_mu);
+        if (!atomic_load(&s_rw_init)) {
+#if defined(__APPLE__)
+            pthread_cond_init(&s_rw_cv, NULL);
+#else
+            pthread_condattr_t a; pthread_condattr_init(&a);
+            pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+            pthread_cond_init(&s_rw_cv, &a); pthread_condattr_destroy(&a);
+#endif
+            atomic_store(&s_rw_init, 1);
+        }
+        pthread_mutex_unlock(&s_rw_mu);
+    }
+#if defined(__APPLE__)
+    struct timespec rel = { (time_t)(timeout_us / 1000000u), (long)(timeout_us % 1000000u) * 1000L };
+#else
+    struct timespec dl; clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_sec += (time_t)(timeout_us / 1000000u); dl.tv_nsec += (long)(timeout_us % 1000000u) * 1000L;
+    if (dl.tv_nsec >= 1000000000L) { dl.tv_nsec -= 1000000000L; dl.tv_sec++; }
+#endif
+    int rc = 0;
+    pthread_mutex_lock(&s_rw_mu);
+    atomic_fetch_add(&s_rw_sleeping, 1);
+    if (gcm_refq_empty(&s_refq) && !atomic_load(&s_gcm_pending)) {
+        /* One wait; any wake-up sends the guest round its loop again. */
+#if defined(__APPLE__)
+        rc = pthread_cond_timedwait_relative_np(&s_rw_cv, &s_rw_mu, &rel);
+#else
+        rc = pthread_cond_timedwait(&s_rw_cv, &s_rw_mu, &dl);
+#endif
+    }
+    atomic_fetch_sub(&s_rw_sleeping, 1);
+    pthread_mutex_unlock(&s_rw_mu);
+    return rc == ETIMEDOUT ? 0 : 1;
+}
+#else
+static void gcm_rw_wake(void) {}
+int cellGcm_ref_wait(unsigned timeout_us) { (void)timeout_us; return -1; }
+#endif
+
+/* A handler was marked pending: guest threads asleep in a wait go round. */
+static void gcm_wake_guest_waiters(void)
+{
+    gcm_rw_wake();
+    if (g_gcm_pump_wanted_hook) g_gcm_pump_wanted_hook();
+}
+
 /* Host-side ticks. The game's host driver (e.g. flow main.cpp) calls
  * these periodically so registered guest handlers fire — that's what
  * drives the title-screen state machine for many games. */
@@ -688,6 +784,176 @@ static atomic_flag s_gcm_pumping = ATOMIC_FLAG_INIT;
  * and mark a vblank+flip tick pending for the main thread to deliver. */
 static u32 s_fifo_getoff;   /* tentative: defined below */
 
+/* ---------------------------------------------------------------------------
+ * The RSX thread's doorbell (PS3_GCM_DOORBELL=1; gcm_doorbell.h has the why).
+ *
+ * The port's frame loop calls cellGcm_frameclock_wait() where it used to
+ * sleep its poll interval. Off, that is the same sleep. On, the loop sleeps
+ * until one of these rings, or until the next vblank tick, or a fallback:
+ *
+ *   PUT    a guest thread reached an HLE call or a timer sleep (ppu_gcm_pump)
+ *          with the FIFO put moved since the last look. The put itself is a
+ *          plain guest store nobody sees; the title's next import or usleep
+ *          -- its wait for the RSX, typically -- is where it shows.
+ *   FLIP   cellGcmSetFlipCommand and friends (the in-FIFO flip is reached by
+ *          the drain itself and needs no bell).
+ *   SEMA   the drain is parked on an NV406E ACQUIRE and an SPU DMA PUT, or a
+ *          PPU thread seen at the pump, wrote the value it waits for.
+ *   PARK   the drain stands on a self-JUMP with put elsewhere (a title that
+ *          links its command blocks by patching the park: put first, patch
+ *          second) and the JUMP word changed, seen the same two ways.
+ *
+ * and it does not sleep at all while the last drain pass moved `get` and there
+ * is more to do (a drain stops at every flip so the loop can present; the rest
+ * of the stream used to wait one poll interval behind it).
+ *
+ * Knobs: PS3_GCM_DOORBELL=1 (live through PS3_TOGGLE_FILE),
+ * PS3_GCM_DOORBELL_FALLBACK_US=<us> (default 4000: the longest sleep with no
+ * bell and no tick due; also the worst case for an event nothing rings for),
+ * PS3_GCM_DOORBELL_SEMA_US=<us> (default 1000: the longest sleep while the
+ * drain is parked on an ACQUIRE or on a self-JUMP awaiting its patch, which a
+ * PPU store or an SPU PUTLLC can write without ringing), PS3_GCM_DOORBELL_STATS=<seconds> (a line every so
+ * often, in either mode: passes, what rang, timeouts that found work, and the
+ * time from an event to the loop serving it).
+ * -----------------------------------------------------------------------*/
+#include "gcm_doorbell.h"
+#ifndef _WIN32
+#include <sys/resource.h>   /* getrusage: the stats line's CPU figure */
+#endif
+static int s_sema_live;               /* tentative: defined with the walker */
+static gcm_doorbell s_db;
+static int      s_db_env = -1;        /* PS3_GCM_DOORBELL */
+static unsigned s_db_fallback_us = 4000, s_db_sema_us = 1000, s_db_stats_s;
+static u32      s_db_put_seen;        /* the put the pump last looked at */
+static u32      s_db_sema_la, s_db_sema_v;   /* what the parked ACQUIRE waits for */
+static int      s_db_park_live;              /* the last pass ended on a self-JUMP with put elsewhere */
+static u32      s_db_park_ea, s_db_park_w;   /* that JUMP's address and word */
+static u32      s_db_getoff_prev = 0xFFFFFFFFu;
+static volatile u64 s_db_ring_ns;     /* first unserved ring (stats) */
+static struct { unsigned passes, rung[GCM_DB_WHY_N], nosleep, timeout, late, served;
+                u64 lat_sum, lat_max, slept_ns, t0; } s_dbs;
+
+static void gcm_db_cfg(void)
+{
+    if (s_db_env >= 0) return;
+    gcm_db_init(&s_db);
+    { const char* e = getenv("PS3_GCM_DOORBELL_FALLBACK_US"); if (e && atoi(e) > 0) s_db_fallback_us = (unsigned)atoi(e); }
+    { const char* e = getenv("PS3_GCM_DOORBELL_SEMA_US");     if (e && atoi(e) > 0) s_db_sema_us = (unsigned)atoi(e); }
+    { const char* e = getenv("PS3_GCM_DOORBELL_STATS");       s_db_stats_s = (e && atoi(e) > 0) ? (unsigned)atoi(e) : 0; }
+    { const char* e = getenv("PS3_GCM_DOORBELL");             s_db_env = (e && atoi(e) > 0) ? 1 : 0; }
+}
+
+static void gcm_db_event(unsigned why)
+{
+    gcm_db_cfg();
+    if (s_db_stats_s && !s_db_ring_ns) s_db_ring_ns = get_timestamp_ns();
+    gcm_db_ring(&s_db, why);
+}
+
+/* For a port's own reasons to wake the RSX thread. */
+void cellGcm_doorbell_ring(void) { gcm_db_event(GCM_DB_USER); }
+
+/* Is there something the next drain pass could do right now? */
+static int gcm_db_work_ready(void)
+{
+    if (s_flip_pending) return 1;
+    if (s_sema_live) return vm_read32(s_db_sema_la) == s_db_sema_v;
+    if (s_db_park_live) return vm_read32(s_db_park_ea) != s_db_park_w;
+    return vm_read32(GCM_CONTROL_GUEST_ADDR + 0) != s_fifo_getoff;
+}
+
+/* Guest side, at every HLE import and timer sleep (ppu_gcm_pump): has the
+ * guest given the RSX something to do since the last look? */
+static void gcm_db_guest_check(void)
+{
+    const u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
+    if (put != s_db_put_seen) {
+        s_db_put_seen = put;
+        if (put != s_fifo_getoff) gcm_db_event(GCM_DB_PUT);
+    }
+    if (s_sema_live && vm_read32(s_db_sema_la) == s_db_sema_v) gcm_db_event(GCM_DB_SEMA);
+    if (s_db_park_live && vm_read32(s_db_park_ea) != s_db_park_w) gcm_db_event(GCM_DB_PARK);
+}
+
+static void gcm_db_stats_line(int on, u64 now)
+{
+    const double secs = (double)(now - s_dbs.t0) / 1e9;
+    /* The whole process's CPU time over the window, in cores: what a change
+     * of waits is worth in heat, whatever it does to the frame time. */
+    double cores = 0;
+#ifndef _WIN32
+    { static double last; struct rusage ru;
+      if (!getrusage(RUSAGE_SELF, &ru)) {
+          const double c = (double)ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6 + (double)ru.ru_stime.tv_sec + ru.ru_stime.tv_usec / 1e6;
+          if (last > 0) cores = (c - last) / secs;
+          last = c; } }
+#endif
+    fprintf(stderr, "[gcm-doorbell] %s %.1fs: %.0f passes/s (rung put=%u flip=%u sema=%u park=%u user=%u, no-sleep=%u, timeout=%u"
+                    " of which found work=%u); event->service avg %llu us max %llu us over %u; asleep %.1f%%; process CPU %.2f cores\n",
+            on ? "on" : "off", secs, s_dbs.passes / secs, s_dbs.rung[0], s_dbs.rung[1], s_dbs.rung[2], s_dbs.rung[3], s_dbs.rung[4],
+            s_dbs.nosleep, s_dbs.timeout, s_dbs.late,
+            (unsigned long long)(s_dbs.served ? s_dbs.lat_sum / s_dbs.served / 1000 : 0),
+            (unsigned long long)(s_dbs.lat_max / 1000), s_dbs.served,
+            100.0 * (double)s_dbs.slept_ns / (double)(now - s_dbs.t0), cores);
+    memset(&s_dbs, 0, sizeof s_dbs);
+    s_dbs.t0 = now;
+}
+
+/* The frame loop's wait between two passes. poll_us is the port's fixed poll
+ * interval (what it slept before, and what this sleeps with the doorbell
+ * off); until_tick_us is the time to its next vblank tick, whatever its
+ * rate. With the doorbell on the timeout is min(until_tick_us, fallback):
+ * neither the tick period nor the poll interval is assumed here. */
+void cellGcm_frameclock_wait(unsigned poll_us, unsigned until_tick_us)
+{
+    gcm_db_cfg();
+    const int on = ps3_toggle_get("PS3_GCM_DOORBELL", s_db_env) > 0;
+    const u64 t0 = s_db_stats_s ? get_timestamp_ns() : 0;
+    unsigned why = 0;
+    int slept = 1;
+    if (!on) {
+#ifdef _WIN32
+        Sleep((DWORD)((poll_us + 999) / 1000));
+#else
+        usleep((useconds_t)poll_us);
+#endif
+        why = gcm_db_wait(&s_db, 0);            /* take what rang; never sleeps */
+    } else {
+        /* More to walk right behind a pass that moved: no sleep. Only after
+         * progress, so a stream the walker cannot advance (parked, stuck) does
+         * not turn this loop into a spin. */
+        const u32 g = s_fifo_getoff;
+        const int progressed = g != s_db_getoff_prev;
+        s_db_getoff_prev = g;
+        if (progressed && gcm_db_work_ready()) {
+            why = gcm_db_wait(&s_db, 0);
+            slept = 0;
+        } else {
+            unsigned t = s_db_fallback_us;
+            if ((s_sema_live || s_db_park_live) && s_db_sema_us < t) t = s_db_sema_us;
+            if (until_tick_us < t) t = until_tick_us;
+            why = gcm_db_wait(&s_db, t ? t : 1);
+        }
+    }
+    if (s_db_stats_s) {
+        const u64 now = get_timestamp_ns();
+        const u64 rung_at = s_db_ring_ns;
+        if (!s_dbs.t0) s_dbs.t0 = t0;
+        s_dbs.passes++;
+        if (slept) s_dbs.slept_ns += now - t0; else s_dbs.nosleep++;
+        for (int i = 0; i < GCM_DB_WHY_N; i++) if (why & (1u << i)) s_dbs.rung[i]++;
+        if (why && rung_at) {
+            const u64 lat = now > rung_at ? now - rung_at : 0;
+            s_dbs.lat_sum += lat; s_dbs.served++;
+            if (lat > s_dbs.lat_max) s_dbs.lat_max = lat;
+        }
+        if (why) s_db_ring_ns = 0;
+        if (!why && slept) { s_dbs.timeout++; if (gcm_db_work_ready()) s_dbs.late++; }
+        if (now - s_dbs.t0 >= (u64)s_db_stats_s * 1000000000ull) gcm_db_stats_line(on, now);
+    }
+}
+
+
 void cellGcm_request_tick(void)
 {
     s_vblank_count++;
@@ -706,9 +972,11 @@ void cellGcm_request_tick(void)
       if (need) {
           u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
           GCM_PENDING_SET(s_fifo_getoff == put ? 3 : 1);
+          gcm_wake_guest_waiters();
           return;
       } }
     GCM_PENDING_SET(3);
+    gcm_wake_guest_waiters();
 }
 
 /* Deliver pending handlers on the calling host thread. Serialize the entire
@@ -718,6 +986,7 @@ void cellGcm_request_tick(void)
  * pending notifications untouched when another pump is active. */
 void ppu_gcm_pump(void)
 {
+    gcm_db_guest_check();
     if (!GCM_PUMP_TRY_ENTER()) return;
     long p = (long)GCM_PENDING_TAKE();
     u64 user = GCM_USER_PENDING_TAKE();
@@ -756,11 +1025,14 @@ void ppu_gcm_pump(void)
             g_ps3_guest_caller(s_user_handler_opd, (uint64_t)cmd, 0, 0, 0, 0, 0, 0, 0);
     }
     GCM_PUMP_LEAVE();
+    /* A handler that just ran may have written the put (inFAMOUS 2's flip
+     * handler does). */
+    if (p || user) gcm_db_guest_check();
 }
 
 /* Back-compat: the old direct entry points now just mark a tick pending (so any
  * caller other than the ticker still works) -- delivery stays on the main thread. */
-void cellGcmTickVBlank(void) { s_vblank_count++; GCM_PENDING_SET(1); }
+void cellGcmTickVBlank(void) { s_vblank_count++; GCM_PENDING_SET(1); gcm_wake_guest_waiters(); }
 /* Only deliver a flip completion when a flip is actually outstanding.
  *
  * Ticking unconditionally at 60 Hz fires the guest's flip handler even when
@@ -779,7 +1051,7 @@ void cellGcmTickFlip(void)
     const int waiting = s_flip_status == CELL_GCM_FLIP_STATUS_WAITING;
     if (waiting) s_flip_tick_seq = s_flip_req_seq;
     FLIP_UNLOCK();
-    if (waiting) GCM_PENDING_SET(2);
+    if (waiting) { GCM_PENDING_SET(2); gcm_wake_guest_waiters(); }
 }
 
 /* Drain the game's GCM FIFO into the RSX backend. Called from the present thread
@@ -1551,9 +1823,18 @@ int cellGcm_take_flip_pending_synced(void)
  * register advances at most one fence per tick, so every value is observable
  * for >= 16 ms, like hardware. (Throttling the DRAIN at fence boundaries
  * instead starved wrap recycles and wedged the backend -- don't.) */
-#define GCM_REF_QLEN 4096
-static u32 s_ref_q[GCM_REF_QLEN];
-static volatile u32 s_ref_qhead = 0, s_ref_qtail = 0;   /* single producer+consumer: the ticker */
+/* The ring lives in gcm_ref_queue.h, which is also where the hand-off between
+ * its producer (the walker, gcm_ref_push_at) and its consumers (the walker
+ * and every guest thread that reads the register, under s_ref_pub_lock) is
+ * ordered. It used to be three plain variables here, "single producer +
+ * consumer: the ticker" -- true when it was written, not since the guest's own
+ * read of the register publishes too. On ARM64 the consumer could then see the
+ * new tail with the slot's old contents, publish the fence of 4096 fences ago
+ * (zero on the first lap) and drop the real one: the guest's wait for that
+ * fence never ended. */
+#include "gcm_ref_queue.h"
+static gcm_refq s_refq;
+static SRWLOCK s_ref_pub_lock;            /* tentative: defined with the publisher */
 
 /* A JUMP/CALL whose target has no IO mapping must not be taken. Taking one
  * teleports the walker into unmapped space, where it can never reach `put`
@@ -1629,6 +1910,11 @@ void gcm_forget_spu_blocks(void)
 
 void gcm_note_spu_put(u32 ea, u32 size)
 {
+    /* The label a parked ACQUIRE waits for, written by this PUT: ring. */
+    if (s_sema_live && s_db_sema_la - ea < size && vm_read32(s_db_sema_la) == s_db_sema_v)
+        gcm_db_event(GCM_DB_SEMA);
+    if (s_db_park_live && s_db_park_ea - ea < size && vm_read32(s_db_park_ea) != s_db_park_w)
+        gcm_db_event(GCM_DB_PARK);
     if (!size || size > 0x40000u) return;
     u32 room = 0;
     u32 io = gcm_ea2io_range(ea, &room);
@@ -1742,14 +2028,17 @@ static void gcm_ref_push_at(u32 v, u32 getoff)
 {
     { static int _d = -1; if (_d < 0) _d = getenv("GCM_REFLOG") ? 1 : 0;
       if (_d) fprintf(stderr, "[refq] drained fence 0x%X at getoff=%08X\n", v, getoff); }
-    u32 t = s_ref_qtail;
-    if (t - s_ref_qhead >= GCM_REF_QLEN) {   /* overflow: drop oldest (keeps liveness) */
-        s_ref_qhead++;
+    if (gcm_refq_full(&s_refq)) {            /* overflow: drop oldest (keeps liveness) */
+        /* head belongs to the consumers: drop under their lock, and only if
+         * none of them made room while this thread waited for it. */
+        AcquireSRWLockExclusive(&s_ref_pub_lock);
+        if (gcm_refq_full(&s_refq)) gcm_refq_pop(&s_refq);
+        ReleaseSRWLockExclusive(&s_ref_pub_lock);
         static int _o = 0;
         if (PS3_LOG_FIRST(_o, 4)) fprintf(stderr, "[cellGcmSys] fence queue overflow -- oldest dropped\n");
     }
-    s_ref_q[t % GCM_REF_QLEN] = v;
-    s_ref_qtail = t + 1;
+    gcm_refq_push(&s_refq, v);
+    gcm_rw_wake();                         /* a guest thread asleep in cellGcm_ref_wait */
 }
 
 /* Global fence-publication counter: lets the lwmutex convoy trace correlate a
@@ -1769,17 +2058,17 @@ unsigned long long ps3_qpc_us(void)
 
 static void gcm_ref_publish_one(void)
 {
-    u32 h = s_ref_qhead;
-    if (h == s_ref_qtail) return;
-    vm_write32(GCM_CONTROL_GUEST_ADDR + 8, s_ref_q[h % GCM_REF_QLEN]);
+    u32 fence;
+    if (!gcm_refq_peek(&s_refq, &fence)) return;
+    vm_write32(GCM_CONTROL_GUEST_ADDR + 8, fence);
     /* stderr, deliberately: [DRAIN] uses printf and stdout is block-buffered
      * when redirected, so its interleaving with an stderr probe is not a
      * timeline. Same stream = same ordering. */
     { static int _rd = -1; if (_rd < 0) _rd = getenv("GCM_REFPUB") ? 1 : 0;
       if (_rd) { static unsigned long _n = 0; if (++_n <= 24)
         fprintf(stderr, "[refpub] t=%lluus #%lu wrote 0x%08X -> readback 0x%08X\n", ps3_qpc_us(), _n,
-                s_ref_q[h % GCM_REF_QLEN], vm_read32(GCM_CONTROL_GUEST_ADDR + 8)); } }
-    s_ref_qhead = h + 1;
+                fence, vm_read32(GCM_CONTROL_GUEST_ADDR + 8)); } }
+    gcm_refq_pop(&s_refq);
     g_gcm_ref_pub_count++;
 }
 
@@ -1851,7 +2140,7 @@ void cellGcm_ref_on_poll(void)
     if (now.QuadPart - s_last_pub >= min_gap) {
         gcm_ref_publish_one();
         s_last_pub = now.QuadPart;
-        dry = (s_ref_qhead == s_ref_qtail);
+        dry = gcm_refq_empty(&s_refq);
     }
     ReleaseSRWLockExclusive(&s_ref_pub_lock);
     if (dry && s_gcm_kick_ev)
@@ -1982,9 +2271,24 @@ void cellGcm_rsx_process_fifo(void)
  * every such wait; it can poll faster while this holds. */
 int cellGcm_drain_sema_blocked(void) { return s_sema_live; }
 
+/* GCM_FAST_WORDS (see the walker): 1 when the draw engine is the only
+ * consumer of 3D method words. Decided once, like the walker's own
+ * `live`/`eng` statics. */
+static int gcm_fast_words(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char* e = getenv("GCM_FAST_WORDS");
+        if ((e && *e == '0') || rsx_live_draw_enabled() || getenv("TCONST_FIFO")) on = 0;
+        else if (rsx_draw_engine_enabled()) on = 1;   /* not latched before the engine is up */
+        else return 0;
+    }
+    return on;
+}
+
 static void gcm_rsx_process_fifo_unlocked(void)
 {
-    s_sema_live = 0;
+    s_sema_live = 0; s_db_park_live = 0;
     { static unsigned _n = 0; static unsigned long long _t0 = 0;
       extern unsigned long long ps3_ms_now(void);
       _n++;
@@ -2234,6 +2538,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   if (put != s_fifo_getoff) {
                       extern unsigned long long ps3_ms_now(void);
                       static u32 park_put;
+                      s_db_park_ea = ea; s_db_park_w = w; s_db_park_live = 1;   /* its patch rings the doorbell */
                       static gcm_run_clock grace;               /* restarts when put moves */
                       const unsigned long long now = ps3_ms_now();
                       if (s_park_off != s_fifo_getoff || park_put != put) {
@@ -2325,7 +2630,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         s_ft_sema_t0 = 0;
                     }
                     if (m == 0x64u)      s_sema_offset = v;
-                    else if (m == 0x6Cu) vm_write32(la, v);
+                    else if (m == 0x6Cu) { vm_write32(la, v); if (g_rsx_label_write_hook) g_rsx_label_write_hook(la, v); }
                     else if (m == 0x68u && vm_read32(la) != v) {
             /* GCM_SEMA_ACQUIRE=1 makes ACQUIRE actually block, which is what
              * the hardware does. Off by default: a title whose label nothing
@@ -2349,6 +2654,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                                                       gcm_run_clock_start(&b_run, now); }
                 if (!blk_ms || gcm_run_clock_ms(&b_run, now) < blk_ms) {
                     if (PS3_FT_ON() && !s_ft_sema_t0) s_ft_sema_t0 = ps3_ft_now();
+                    s_db_sema_la = la; s_db_sema_v = v;   /* what rings the doorbell */
                     sem_blocked = 1; break;
                 }
                 if (s_ft_sema_t0) {
@@ -2368,6 +2674,43 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 continue;
             }
             const int fifo_dbg = gcm_fifo_dbg();
+            /* GCM_FAST_WORDS (on unless 0): a run of subchannel-0 words that
+             * holds none of the methods this walker acts on itself
+             * (SET_REFERENCE 0x50, GET_REPORT 0x1800, the semaphore releases
+             * 0x1D6C..0x1D74) is only ever handed to the draw engine below,
+             * word by word, when the engine is the one consumer (no live
+             * D3D12 mirror, no FIFO diagnostics, GCM_LEAN_STATE on). Those
+             * runs -- nearly all of a frame's ~370,000 words -- are fed from
+             * here: the same calls in the same order, with the IO mapping
+             * looked up once for a run inside one 1 MB page and none of the
+             * per-word tests that could not fire. (The Punisher port's
+             * "geometry methods in a small entry function".) */
+            if (subch == 0 && count && !fifo_dbg && gcm_fast_words() && gcm_lean_state()) {
+                const u32 m_last = (type == 0) ? method + (count - 1u) * 4u : method;
+                const u32 io0 = s_fifo_getoff + 4u, io1 = s_fifo_getoff + count * 4u;
+                const int special = (method <= 0x0050u && m_last >= 0x0050u) ||
+                                    (method <= 0x1800u && m_last >= 0x1800u) ||
+                                    (method <= 0x1D74u && m_last >= 0x1D6Cu);
+                const u32 dea0 = (!special && (io0 >> 20) == (io1 >> 20)) ? gcm_io2ea(io0) : 0;
+                if (dea0) {
+                    /* GCM_FAST_BURST (on unless 0): an incrementing packet of
+                     * such a run goes to the engine in one call, which stores
+                     * its transform constants and plain register words
+                     * itself (rsx_dispatch_methods_be) -- same register file,
+                     * same order. 0 = one call per word, as before. */
+                    static int s_burst = -1;
+                    if (__builtin_expect(s_burst < 0, 0)) { const char* e = getenv("GCM_FAST_BURST"); s_burst = !(e && *e == '0'); }
+                    if (type == 0 && count > 1u && s_burst)
+                        rsx_draw_engine_methods_be(method, vm_ptr8(dea0), count);
+                    else if (type == 0) for (u32 i = 0; i < count; i++)
+                        rsx_draw_engine_method(method + i * 4u, vm_read32(dea0 + i * 4u));
+                    else for (u32 i = 0; i < count; i++)
+                        rsx_draw_engine_method(method, vm_read32(dea0 + i * 4u));
+                    s_frame_bytes += 4 + count * 4; s_walk_bytes += 4 + count * 4;
+                    s_fifo_getoff += 4 + count * 4;
+                    continue;
+                }
+            }
             for (u32 i = 0; i < count; i++) {
                 u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                 if (!dea) break;
@@ -2891,6 +3234,7 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
         s_current_display_buffer_id = bufferId;
         s_flip_pending = 1;   /* ticker: present BEFORE the next drain */
         s_flip_request_count++;
+        gcm_db_event(GCM_DB_FLIP);
     }
     /* Flip requested but not yet shown: a subsequent cellGcmSetWaitFlip blocks
      * until the present thread's cellGcmTickFlip marks it done (vsync). */
@@ -3961,6 +4305,7 @@ void cellGcmQueueUserCommand(u32 cmd)
 {
     GCM_USER_STORE(cmd);
     GCM_USER_PENDING_STORE((1ULL << 32) | cmd);
+    gcm_wake_guest_waiters();
 }
 
 /* Invalidate a tile region (unbind + clear) */

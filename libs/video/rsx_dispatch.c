@@ -389,6 +389,10 @@ static u32 s_ed_flips, s_ed_n, s_ed_packets, s_ed_printed;
 static u32 s_ed_m[24], s_ed_a[24];
 static int s_ed_on = -1; static u32 s_ed_from;
 
+/* RSX_DSP_DIRECT: methods seen to be plain register stores (see below). */
+static u8 s_direct[RSX_DSP_NUM_REGS];
+static int s_direct_on = -1;
+
 void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
 {
     method &= 0xFFFFC;
@@ -423,6 +427,19 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
     }
     rsx->seen[idx]++;
     rsx->regs[idx] = arg;
+
+    /* RSX_DSP_DIRECT (on unless 0): a method that once fell through every
+     * test below to the switch's default is a plain register store, and
+     * which tests a method meets depends on the method alone -- so it is
+     * remembered and returns here from then on, past the two upload-window
+     * tests, the eight immediate-mode ranges and the switch. (The Punisher
+     * port's "straight to the switch once it has been there".) Most of the
+     * ~370,000 method words of an inFAMOUS 2 frame are such stores. */
+    if (__builtin_expect(s_direct_on < 0, 0)) {
+        const char* e = getenv("RSX_DSP_DIRECT");
+        s_direct_on = !(e && *e == '0');
+    }
+    if (s_direct[idx] & (u8)s_direct_on) return;
 
     /* Transform program upload window: word goes to instruction slot
      * VP_UPLOAD_FROM_ID; the load pointer advances after every completed
@@ -558,8 +575,133 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
         break;
 
     default:
+        s_direct[idx] = 1;
         break;
     }
+}
+
+/* count words of one incrementing packet from `method`, still in guest
+ * (big-endian) byte order at `be`: exactly what count rsx_dispatch_method
+ * calls would do, for the FIFO walker's GCM_FAST_BURST. Two kinds of word
+ * are stored here without the call: a transform constant (0x1F00..0x1F7C --
+ * a few rows per draw, the largest packets of a frame; none of them moves
+ * the load pointer) and a method RSX_DSP_DIRECT has seen to be a plain
+ * register store. Every other word goes through rsx_dispatch_method, in its
+ * place in the packet, so a mixed packet is still in order. With
+ * RSX_DSP_DIRECT=0 only the constants are stored here. Word by word while
+ * RSX_EMPTY_DRAW_LOG or RSX_CONST_LOG is set (they print per word), and
+ * until the first rsx_dispatch_method call has read the knobs.
+ * (Resistance 1's rsx_dispatch_methods_be; tests/test_dispatch_burst.c.) */
+static u64 s_burst_stat[4];   /* packets, constant words, direct words, words dispatched */
+void rsx_dispatch_burst_stats(unsigned long long out[4])
+{
+    for (int i = 0; i < 4; i++) out[i] = s_burst_stat[i];
+}
+/* GCM_FAST_BURST=2: a packet whose every word the burst stores itself (a
+ * constant or a direct word -- no sink can be called) is run both ways on
+ * the live register file and compared: the registers and write counts it
+ * covers and the whole constant table. The word-by-word result is kept.
+ * "[burst] verify: N packets checked, M mismatches" every 4194304 packets.
+ * 0: not such a packet, nothing done. */
+static int s_burst_verify = -1, s_burst_in_verify;
+static u64 s_bv_checked, s_bv_bad;
+static int burst_verify(rsx_dispatch* rsx, u32 method, const u8* be, u32 count)
+{
+    enum { BV_MAX = 2048 };
+    static u32 regs0[BV_MAX], seen0[BV_MAX], regs1[BV_MAX], seen1[BV_MAX];
+    static u32 c0[RSX_DSP_NUM_CONSTANTS][4], c1[RSX_DSP_NUM_CONSTANTS][4];
+    const u32 idx0 = method >> 2;
+    if (count > BV_MAX) return 0;
+    for (u32 i = 0; i < count; i++) {
+        const u32 idx = idx0 + i;
+        if (!(idx - (M_VP_UPLOAD_CONST >> 2) < 32u) && !(s_direct[idx] & (u8)s_direct_on)) return 0;
+    }
+    memcpy(regs0, &rsx->regs[idx0], (size_t)count * 4u); memcpy(seen0, &rsx->seen[idx0], (size_t)count * 4u);
+    memcpy(c0, rsx->constants, sizeof c0);
+    s_burst_in_verify = 1;
+    rsx_dispatch_methods_be(rsx, method, be, count);
+    s_burst_in_verify = 0;
+    memcpy(regs1, &rsx->regs[idx0], (size_t)count * 4u); memcpy(seen1, &rsx->seen[idx0], (size_t)count * 4u);
+    memcpy(c1, rsx->constants, sizeof c1);
+    memcpy(&rsx->regs[idx0], regs0, (size_t)count * 4u); memcpy(&rsx->seen[idx0], seen0, (size_t)count * 4u);
+    memcpy(rsx->constants, c0, sizeof c0);
+    for (u32 i = 0; i < count; i++) {
+        u32 raw; memcpy(&raw, be + (size_t)i * 4u, 4u);
+        rsx_dispatch_method(rsx, method + i * 4u, __builtin_bswap32(raw));
+    }
+    s_bv_checked++;
+    if (memcmp(regs1, &rsx->regs[idx0], (size_t)count * 4u) || memcmp(seen1, &rsx->seen[idx0], (size_t)count * 4u) ||
+        memcmp(c1, rsx->constants, sizeof c1)) {
+        if (s_bv_bad++ < 16)
+            fprintf(stderr, "[burst] verify MISMATCH: method 0x%04X x%u (constant slot %u)\n", method, count,
+                    rsx->regs[M_VP_UPLOAD_CONST_ID >> 2]);
+    }
+    if ((s_bv_checked & 0x3FFFFFu) == 0)
+        fprintf(stderr, "[burst] verify: %llu packets checked, %llu mismatches\n",
+                (unsigned long long)s_bv_checked, (unsigned long long)s_bv_bad);
+    return 1;
+}
+void rsx_dispatch_methods_be(rsx_dispatch* rsx, u32 method, const u8* be, u32 count)
+{
+    static int const_log = -1;
+    if (__builtin_expect(const_log < 0, 0)) const_log = getenv("RSX_CONST_LOG") != NULL;
+    method &= 0xFFFFC;
+    const u32 idx0 = method >> 2;
+    if (s_ed_on != 0 || s_direct_on < 0 || const_log ||
+        (u64)idx0 + count > RSX_DSP_NUM_REGS) {
+        for (u32 i = 0; i < count; i++) {
+            u32 raw; memcpy(&raw, be + (size_t)i * 4u, 4u);
+            rsx_dispatch_method(rsx, method + i * 4u, __builtin_bswap32(raw));
+        }
+        return;
+    }
+    if (__builtin_expect(s_burst_verify < 0, 0)) { const char* e = getenv("GCM_FAST_BURST"); s_burst_verify = e && e[0] == '2'; }
+    if (__builtin_expect(s_burst_verify, 0) && !s_burst_in_verify && burst_verify(rsx, method, be, count)) return;
+    /* The common packet: all of it inside the constant window, and every
+     * slot it can reach inside the table (the load pointer is not one of its
+     * registers, so it is read once). Three plain copies. */
+    const u32 word0 = idx0 - (M_VP_UPLOAD_CONST >> 2);
+    if (word0 < 32u && count <= 32u - word0) {
+        const u32 base_slot = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2];
+        if (base_slot <= RSX_DSP_NUM_CONSTANTS - 8u) {
+            u32* restrict regs = &rsx->regs[idx0];
+            u32* restrict seen = &rsx->seen[idx0];
+            u32* restrict cst = &rsx->constants[base_slot][0] + word0;
+            for (u32 i = 0; i < count; i++) {
+                u32 raw; memcpy(&raw, be + (size_t)i * 4u, 4u);
+                const u32 arg = __builtin_bswap32(raw);
+                regs[i] = arg;
+                cst[i] = arg;
+                seen[i]++;
+            }
+            s_burst_stat[0]++; s_burst_stat[1] += count;
+            return;
+        }
+    }
+    const u8 direct_on = (u8)s_direct_on;
+    u32 n_const = 0, n_direct = 0;
+    for (u32 i = 0; i < count; i++) {
+        u32 raw; memcpy(&raw, be + (size_t)i * 4u, 4u);
+        const u32 arg = __builtin_bswap32(raw);
+        const u32 idx = idx0 + i;
+        const u32 word = idx - (M_VP_UPLOAD_CONST >> 2);
+        if (word < 32u) {   /* 0x1F00..0x1F7C */
+            rsx->seen[idx]++;
+            rsx->regs[idx] = arg;
+            const u32 slot = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2] + (word >> 2);
+            if (slot < RSX_DSP_NUM_CONSTANTS)
+                rsx->constants[slot][word & 3] = arg;
+            n_const++;
+        } else if (s_direct[idx] & direct_on) {
+            rsx->seen[idx]++;
+            rsx->regs[idx] = arg;
+            n_direct++;
+        } else {
+            rsx_dispatch_method(rsx, idx << 2, arg);
+        }
+    }
+    s_burst_stat[0]++; s_burst_stat[1] += n_const; s_burst_stat[2] += n_direct;
+    s_burst_stat[3] += count - n_const - n_direct;
 }
 
 /* ---- getters ----------------------------------------------------------- */

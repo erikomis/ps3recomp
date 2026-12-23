@@ -300,6 +300,11 @@ typedef struct spu_context {
      * reservation: no lock is needed to move one (T-0015). */
     uint64_t resv_word;
     uint32_t atomic_stat;      /* last atomic op result -> MFC_RdAtomicStat */
+    /* SPU_LLAR_BACKOFF (spu_channels.c GETLLAR): how many GETLLARs in a row
+     * read the same line back unchanged. Owner thread only. It sits in what
+     * was alignment padding before dbg_getllar, so no offset and not the size
+     * of the context change. */
+    uint32_t llar_poll_n;
     uint64_t dbg_getllar;      /* SPU_PUTLLC_WHY: GETLLARs issued      */
     uint8_t  resv_line[128];   /* snapshot of the line at GETLLAR time */
 
@@ -575,7 +580,38 @@ SPU_GATE int g_spu_ls_probe   = -1;  /* spu_ls_read_probe (SPU_LS_LOWREAD)      
 SPU_GATE int g_spu_smc_watch  = -1;  /* spu_ls_write_probe_smc (SPU_SMC_WATCH)  */
 SPU_GATE int g_wws_code_probe = 0;   /* WWS code-buffer resolution, capped      */
 SPU_GATE int g_wws_read_probe = 0;
-extern int g_spu_ls_dbg;     /* any LS debug hook armed (spu_channels.c) */
+/* SPU_DSO_LOCAL: the gates the lifted code reads on every LS access (g_spu_ls_dbg) and on every
+ * direct hop (g_spu_direct, g_spu_stack_reset_hint) are defined in the runtime, which is linked
+ * into the same image as the lifted code. In a position-independent build (Android's libmain.so)
+ * a reference to a default-visibility extern goes through the GOT: one more load, and a
+ * register to hold the address, at each of those sites (lld cannot relax the pair when the
+ * compiler separates it, which it does). Hidden visibility makes the reference pc-relative.
+ * After undecuple/loom patch 1102, which is about the same reads (it gives the gates cache
+ * lines of their own on PE; in the Android image they already sit among write-once flags).
+ * ELF only. -DSPU_DSO_LOCAL= (empty) for a build that keeps the runtime in another shared
+ * object than the lifted code. */
+#ifndef SPU_DSO_LOCAL
+#  if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+#    define SPU_DSO_LOCAL __attribute__((visibility("hidden")))
+#  else
+#    define SPU_DSO_LOCAL
+#  endif
+#endif
+extern SPU_DSO_LOCAL int g_spu_ls_dbg;     /* any LS debug hook armed (spu_channels.c) */
+/* SPU_LS_NO_DIAG (compile time, -DSPU_LS_NO_DIAG): the LS accessors carry no debug gate at
+ * all. With SPU_DSO_LOCAL the gate is already pc-relative, but it is still a load, a test
+ * and a branch to a cold call at every LS access, and the load cannot be hoisted: the LS
+ * stores are byte stores, which may alias the gate as far as the compiler knows, so it is
+ * read again after each one. Code built with this defined cannot arm SPU_LS_WATCH,
+ * SPU_LS_LOWREAD, SPU_SMC_WATCH or SPU_WWS_PROBES (spu_channels.c says so at start-up when
+ * one of them is set and it was built that way too); the diagnostics of the MFC and channel
+ * paths are not affected. The SPU regions never had the gate. Meant for the Android image;
+ * the desktop builds keep it. */
+#ifdef SPU_LS_NO_DIAG
+#  define SPU_LS_DBG_ARMED() 0
+#else
+#  define SPU_LS_DBG_ARMED() (__builtin_expect(g_spu_ls_dbg != 0, 0))
+#endif
 static __attribute__((noinline, cold)) void spu_ls_read_probe(const spu_context* ctx, uint32_t lsa)
 {
     /* SPU_LS_LOWREAD=1: a job that reads its OWN first bytes as data is
@@ -620,7 +656,7 @@ static __attribute__((noinline, cold)) void spu_ls_read_probe(const spu_context*
 static inline __attribute__((always_inline)) u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
 {
     u128 v;
-    if (__builtin_expect(g_spu_ls_dbg != 0, 0)) {
+    if (SPU_LS_DBG_ARMED()) {
         spu_ls_read_probe(ctx, lsa);
         spu_ls_watch_hit2(ctx, lsa & (SPU_LS_MASK & ~0xFu), 0, &ctx->ls[lsa & (SPU_LS_MASK & ~0xFu)],
                           (uint32_t)ctx->pc & SPU_LS_MASK, ctx->gpr[0]._u32[0] & SPU_LS_MASK);
@@ -707,7 +743,7 @@ static inline __attribute__((always_inline)) void spu_ls_write128(spu_context* c
      * why it resolves to an empty buffer: the resolved address, the whole
      * bufferSetArray (0xDF0), and the live loadCommands (0xC00) whose RunJob
      * command (commandNum==5) names the code buffer set. */
-    if (__builtin_expect(g_spu_ls_dbg != 0, 0) && lsa == 0x1320 && ctx->image_id == 2 && ctx->policy_mode)
+    if (SPU_LS_DBG_ARMED() && lsa == 0x1320 && ctx->image_id == 2 && ctx->policy_mode)
         spu_ls_write_probe_pre(ctx, lsa, val);
 #if SPU_LS_FAST
     uint32_t w0 = SPU_BSWAP32(val._u32[0]), w1 = SPU_BSWAP32(val._u32[1]);
@@ -723,7 +759,7 @@ static inline __attribute__((always_inline)) void spu_ls_write128(spu_context* c
         p[i*4 + 3] = (uint8_t)w;
     }
 #endif
-    if (__builtin_expect(g_spu_ls_dbg != 0, 0)) {
+    if (SPU_LS_DBG_ARMED()) {
         spu_ls_watch_hit2(ctx, lsa, 1, p, (uint32_t)ctx->pc & SPU_LS_MASK,
                           ctx->gpr[0]._u32[0] & SPU_LS_MASK);
         if (g_spu_smc_watch) spu_ls_write_probe_smc(ctx, lsa, p);
@@ -738,13 +774,39 @@ static inline __attribute__((always_inline)) void spu_ls_write128(spu_context* c
  * tests/test_spu_ls_lean.c checks both against the forms above. */
 #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
 #include <arm_neon.h>
+/* SPU_COLD_CC: the calling convention of the armed-diagnostic side of the lean LS accessors.
+ * Every lifted function that touches LS holds a call to it behind g_spu_ls_dbg. Under the
+ * standard AAPCS64 that call clobbers x9-x15 and v0-v7/v16-v31 (and the high halves of
+ * v8-v15), so the compiler kept the function's live SPU registers in callee-saved registers
+ * and each lifted function, down to a six-instruction chunk reached by SPU_DIRECT, opened
+ * with a full prologue (up to d8-d15 and x19-x28, a 0x120-byte frame) and closed with the
+ * matching epilogue: paid once per hop. preserve_all makes the callee save x9-x15 and
+ * q8-q31 instead, so the hot side keeps its values in registers that cost it nothing and
+ * shrink-wrapping moves what is left of the frame to the cold side. The idea is
+ * undecuple/loom's patches 1099 (lifted SPU functions that save nothing between hops) and
+ * 1107 (the gated accessor's cold side out of line), in the form AArch64 has for it.
+ * The hooks, their order and their arguments are unchanged. -DSPU_COLD_CC= (empty) gives
+ * the standard convention back. clang only: GCC has no preserve_all. */
+#ifndef SPU_COLD_CC
+#  if defined(__aarch64__) && defined(__clang__) && defined(__has_attribute)
+#    if __has_attribute(preserve_all)
+#      define SPU_COLD_CC __attribute__((preserve_all))
+#    endif
+#  endif
+#  ifndef SPU_COLD_CC
+#    define SPU_COLD_CC
+#  endif
+#endif
+/* The two read hooks of spu_ls_read128, in its order, as one cold call. */
+static SPU_COLD_CC __attribute__((noinline, cold)) void spu_ls_read128_dbg(const spu_context* ctx, uint32_t lsa)
+{
+    spu_ls_read_probe(ctx, lsa);
+    spu_ls_watch_hit2(ctx, lsa & (SPU_LS_MASK & ~0xFu), 0, &ctx->ls[lsa & (SPU_LS_MASK & ~0xFu)],
+                      (uint32_t)ctx->pc & SPU_LS_MASK, ctx->gpr[0]._u32[0] & SPU_LS_MASK);
+}
 static inline __attribute__((always_inline)) u128 spu_ls_read128_lean(const spu_context* ctx, uint32_t lsa)
 {
-    if (__builtin_expect(g_spu_ls_dbg != 0, 0)) {
-        spu_ls_read_probe(ctx, lsa);
-        spu_ls_watch_hit2(ctx, lsa & (SPU_LS_MASK & ~0xFu), 0, &ctx->ls[lsa & (SPU_LS_MASK & ~0xFu)],
-                          (uint32_t)ctx->pc & SPU_LS_MASK, ctx->gpr[0]._u32[0] & SPU_LS_MASK);
-    }
+    if (SPU_LS_DBG_ARMED()) spu_ls_read128_dbg(ctx, lsa);
     u128 v;
     vst1q_u8(v._u8, vrev32q_u8(vld1q_u8(&ctx->ls[lsa & (SPU_LS_MASK & ~0xFu)])));
     return v;
@@ -752,13 +814,13 @@ static inline __attribute__((always_inline)) u128 spu_ls_read128_lean(const spu_
 /* With a debug hook armed, the whole store out of line: spu_ls_write128 itself, so the
  * hooks run in the same order around the same store. One test of g_spu_ls_dbg per store
  * instead of two (the second had to reload it after the byte store). */
-static __attribute__((noinline, cold)) void spu_ls_write128_dbg(spu_context* ctx, uint32_t lsa, u128 val)
+static SPU_COLD_CC __attribute__((noinline, cold)) void spu_ls_write128_dbg(spu_context* ctx, uint32_t lsa, u128 val)
 {
     spu_ls_write128(ctx, lsa, val);
 }
 static inline __attribute__((always_inline)) void spu_ls_write128_lean(spu_context* ctx, uint32_t lsa, u128 val)
 {
-    if (__builtin_expect(g_spu_ls_dbg != 0, 0)) { spu_ls_write128_dbg(ctx, lsa, val); return; }
+    if (SPU_LS_DBG_ARMED()) { spu_ls_write128_dbg(ctx, lsa, val); return; }
     vst1q_u8(&ctx->ls[lsa & (SPU_LS_MASK & ~0xFu)], vrev32q_u8(vld1q_u8(val._u8)));
 }
 #else
@@ -1122,8 +1184,8 @@ static inline void spu_pchist_tick(const spu_context* ctx)
  * enabled. Anything else takes the trampoline as before.
  * PS3_SPU_DIRECT=0 (environment or PS3_TOGGLE_FILE) = always the trampoline;
  * diagnostics that watch each drain step turn it off (spu_drain.c). */
-extern volatile int g_spu_direct;       /* -1 not read yet, 0 off, 1 on */
-extern uint8_t g_spu_stack_reset_hint[1024];
+extern SPU_DSO_LOCAL volatile int g_spu_direct;       /* -1 not read yet, 0 off, 1 on */
+extern SPU_DSO_LOCAL uint8_t g_spu_stack_reset_hint[1024];
 #if defined(__clang__)
 #  define SPU_DIRECT_TAIL(ctx, fn) __attribute__((musttail)) return fn(ctx)
 #else

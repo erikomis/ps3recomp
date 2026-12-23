@@ -101,6 +101,28 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self);
  * that thread's own lwarx reservation alone. */
 void spu_coh_notify_write_from_ppu(uint32_t ea);
 
+/* Line watch: a PPU thread's wait for an SPU to write a piece of main memory.
+ *
+ * Titles wait for SPU work by polling the memory the SPU updates -- a job
+ * list's counters, a done flag -- with sys_timer_usleep(1..10) in between,
+ * tens of thousands of wake-ups a second. A port that knows such a loop
+ * (which guest call site, which address) turns its sleep into this: the
+ * thread sleeps until an SPU PUTLLC or PUTLLUC (or a PPU store to a line an
+ * SPU has reserved) touches [ea, ea+len), or until timeout_us. SPU DMA PUTs
+ * count once the port chains ps3_linewatch_note into g_spu_put_hook.
+ *
+ * The watch stays armed between two calls of the same thread with the same
+ * range, so a write that lands while the guest is re-checking its condition
+ * is not lost: the next call returns at once. Only the first call of a new
+ * wait can miss a write (the one between the guest's check and the arming),
+ * and that one costs the timeout. Returns 1 = written, 0 = timeout, -1 = no
+ * watch available (more threads than slots; sleep as before). */
+int ps3_linewatch_wait(uint32_t ea, uint32_t len, uint64_t timeout_us);
+/* Wake every watcher without marking anything written (it returns 0). */
+void ps3_linewatch_kick(void);
+/* [ea, ea+size) was written by a writer the coherency layer does not see. */
+void ps3_linewatch_note(uint32_t ea, uint32_t size);
+
 /* PPU lwarx/ldarx reservations: the whole 128-byte granule, cleared by any
  * other agent's store to it (see spu_coherency.c). reserve/holds/drop expect
  * the lock-line lock held; thread_exit takes it. */

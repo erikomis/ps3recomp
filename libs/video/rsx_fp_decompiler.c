@@ -1867,22 +1867,91 @@ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
  * Cube units are skipped: their coordinate is a float3 direction, and
  * RSX_TEX_FMT_UNNORM has no meaning for one.
  */
+/* RSX_FP_FBFETCH_PROJ: is the Sample argument at `arg` the register form
+ * "((r[K]).xyzw).xy)" with r[K].xy = tcN.xy / tcN.z, and nothing else? The
+ * register must be written exactly once in the whole program, by the divide
+ * statement, at the top level of main (so not under a branch or in a loop)
+ * and before the use at `use`. Returns the texcoord N, or -1. */
+static int fbf_proj_register_tc(const char* hlsl, const char* use, const char* arg)
+{
+    unsigned k = 0; int n = 0;
+    if (sscanf(arg, "((r[%u]).xyzw).xy)%n", &k, &n) != 1 || !n || k >= 48u) return -1;
+    { char form[40]; snprintf(form, sizeof form, "((r[%u]).xyzw).xy)", k);   /* exactly this text */
+      if (strncmp(arg, form, strlen(form))) return -1; }
+    const char* mainp = strstr(hlsl, "PSOutput main(");
+    if (!mainp) mainp = strstr(hlsl, "float4 main(");
+    if (!mainp) return -1;
+    /* Every write of r[K]: "r[K].<mask> = _v." */
+    char wr[16]; snprintf(wr, sizeof wr, "r[%u].", k);
+    const size_t wl = strlen(wr);
+    u32 writes = 0;
+    for (const char* q = hlsl; (q = strstr(q, wr)) != NULL; q += wl) {
+        if (q > hlsl && ((q[-1] >= 'a' && q[-1] <= 'z') || (q[-1] >= 'A' && q[-1] <= 'Z') || q[-1] == '_')) continue;
+        const char* m = q + wl;
+        while (*m == 'x' || *m == 'y' || *m == 'z' || *m == 'w') m++;
+        if (m != q + wl && !strncmp(m, " = ", 3)) writes++;
+    }
+    if (writes != 1) return -1;
+    for (u32 tcn = 0; tcn < 10; tcn++) {
+        char def[256];
+        snprintf(def, sizeof def,
+                 "{ float4 _v = (float4)((((input.tc%u * _rsx_inv_w(input.position))).xyzw) / "
+                 "(((input.tc%u * _rsx_inv_w(input.position))).zzzz).x); r[%u].xy = _v.xy; }", tcn, tcn, k);
+        const char* d = strstr(mainp, def);
+        if (!d || d >= use) continue;
+        /* Top level of main: one open brace (main's own) before it. */
+        int depth = 0;
+        for (const char* q = mainp; q < d; q++) { if (*q == '{') depth++; else if (*q == '}') depth--; }
+        if (depth != 1) return -1;
+        return (int)tcn;
+    }
+    return -1;
+}
+
 /* See rsx_fp_decompiler.h. */
 int rsx_fp_apply_fbfetch(char* hlsl, u32 hlsl_size, u32 unit_mask,
                          const u8 att[16], const u8 sel[16][4], u32* applied)
 {
+    return rsx_fp_apply_fbfetch_ex(hlsl, hlsl_size, unit_mask, att, sel, 0u, applied, NULL, NULL);
+}
+
+int rsx_fp_apply_fbfetch_ex(char* hlsl, u32 hlsl_size, u32 unit_mask,
+                            const u8 att[16], const u8 sel[16][4], u32 flags,
+                            u32* applied, u32* proj_units, u32* proj_tc_mask)
+{
+    rsx_fp_fbfetch_info info;
+    const int r = rsx_fp_apply_fbfetch_ex2(hlsl, hlsl_size, unit_mask, att, sel, flags, applied, &info);
+    if (proj_units) *proj_units = info.proj_units;
+    if (proj_tc_mask) *proj_tc_mask = info.proj_tcs;
+    return r;
+}
+
+int rsx_fp_apply_fbfetch_ex2(char* hlsl, u32 hlsl_size, u32 unit_mask,
+                             const u8 att[16], const u8 sel[16][4], u32 flags,
+                             u32* applied, rsx_fp_fbfetch_info* info)
+{
     if (applied) *applied = 0;
+    if (info) memset(info, 0, sizeof *info);
+    rsx_fp_fbfetch_info fi; memset(&fi, 0, sizeof fi);
     if (!hlsl || !unit_mask) return 0;
     const size_t used0 = strlen(hlsl);
     char* out = (char*)malloc(hlsl_size);
     if (!out) return -1;
     u32 ok_units = 0;
+    /* PS3RECOMP_ENG_FBFETCH_TC=1 (from the inFAMOUS 1 port): also a texcoord
+     * used without the perspective divide, as full-screen passes do (a screen
+     * quad has w = 1, so it is the same coordinate). Nothing proves that the
+     * texcoord is the fragment's own pixel: off unless asked for, and
+     * RSX_FP_FBFETCH_TC asks for it per call. */
+    static int s_tc = -1;
+    if (s_tc < 0) { const char* e = getenv("PS3RECOMP_ENG_FBFETCH_TC"); s_tc = e && e[0] == '1'; }
+    const int tc_form = s_tc || (flags & RSX_FP_FBFETCH_TC);
     /* Pass 1: which units qualify -- every use of the unit is a Sample at a
      * projected texcoord. The separate-texture form's declaration
      * ("rsx_texN : register(tN)") is not a use. */
     for (u32 u = 0; u < 16; u++) {
         if (!((unit_mask >> u) & 1u) || att[u] > 3) continue;
-        u32 uses = 0, good = 0;
+        u32 uses = 0, good = 0, u_proj = 0, u_ptcs = 0, u_dir = 0, u_dtcs = 0, u_tc = 0, u_ttcs = 0;
         for (int form = 0; form < 2; form++) {
             char name[24];
             snprintf(name, sizeof name, form ? "rsx_tex%u" : "rsx_tex[%u]", u);
@@ -1896,14 +1965,35 @@ int rsx_fp_apply_fbfetch(char* hlsl, u32 hlsl_size, u32 unit_mask,
                 snprintf(pre, sizeof pre, ".Sample(rsx_samp[%u], ", u);
                 if (strncmp(q + nl, pre, strlen(pre))) continue;
                 const char* arg = q + nl + strlen(pre);
-                for (u32 tcn = 0; tcn < 10; tcn++) {
+                int hit = 0;
+                for (u32 tcn = 0; tcn < 10 && !hit; tcn++) {
                     char want[96];
+                    /* RSX_FP_FBFETCH_NO_DIRECT: the caller could not show
+                     * that this coordinate is the fragment's own pixel. */
                     snprintf(want, sizeof want, "(((input.tc%u * _rsx_inv_w(input.position))).xyzw).xy)", tcn);
-                    if (!strncmp(arg, want, strlen(want))) { good++; break; }
+                    if (!(flags & RSX_FP_FBFETCH_NO_DIRECT) && !strncmp(arg, want, strlen(want))) {
+                        good++; hit = 1; u_dir = 1; u_dtcs |= 1u << tcn; break;
+                    }
+                    if (tc_form) {
+                        snprintf(want, sizeof want, "((input.tc%u).xyzw).xy)", tcn);
+                        if (!strncmp(arg, want, strlen(want))) { good++; hit = 1; u_tc = 1; u_ttcs |= 1u << tcn; break; }
+                    }
+                }
+                /* RSX_FP_FBFETCH_PROJ: a register holding tcN.xy / tcN.z
+                 * (inFAMOUS 1's decals; the caller answers for the vertex
+                 * program and the viewport, see the header). */
+                if (!hit && (flags & RSX_FP_FBFETCH_PROJ)) {
+                    const int tcn = fbf_proj_register_tc(hlsl, q, arg);
+                    if (tcn >= 0) { good++; u_proj = 1; u_ptcs |= 1u << tcn; }
                 }
             }
         }
-        if (uses && uses == good) ok_units |= 1u << u;
+        if (uses && uses == good) {
+            ok_units |= 1u << u;
+            if (u_proj) { fi.proj_units |= 1u << u; fi.proj_tcs |= u_ptcs; }
+            if (u_dir)  { fi.direct_units |= 1u << u; fi.direct_tcs |= u_dtcs; }
+            if (u_tc)   { fi.tc_units |= 1u << u; fi.tc_tcs |= u_ttcs; }
+        }
     }
     if (!ok_units) { free(out); return 0; }
     /* Pass 2: rewrite. Declarations go before the entry point. */
@@ -1964,6 +2054,7 @@ int rsx_fp_apply_fbfetch(char* hlsl, u32 hlsl_size, u32 unit_mask,
     memcpy(hlsl, out, o + 1);
     free(out);
     if (applied) *applied = ok_units;
+    if (info) *info = fi;
     return 0;
 }
 

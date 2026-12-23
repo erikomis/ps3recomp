@@ -3239,6 +3239,13 @@ extern "C" __attribute__((weak)) void ppu_gcm_pump(void);   /* cellGcmSys.c */
 #define PS3_SC_INFLIGHT_MAX 64
 extern "C" uint32_t g_sc_inflight[PS3_SC_INFLIGHT_MAX] = { 0 };
 
+/* A port's own handling of a guest syscall: called for every lv2 syscall,
+ * after the GCM pump and inside the in-flight/FTRACE bookkeeping; non-zero =
+ * handled (the hook set r3), zero = go on as usual. For a title-specific poll
+ * loop turned into an event wait (a usleep the port knows the wake condition
+ * of). NULL = one predictable test per syscall. */
+extern "C" int (*g_ps3_syscall_hook)(ppu_context* ctx, uint64_t num) = nullptr;
+
 extern "C" void lv2_syscall(ppu_context* ctx)
 {
     /* One-shot: PPU_GUARD_EA=<hex> arms the page guard on that address without
@@ -3311,6 +3318,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
         for(uint64_t k=0;k<function_table_count;k++){ uintptr_t h=(uintptr_t)function_table[k].func; if(h<=tgt&&h>bh){bh=h;bg=function_table[k].addr;} }
         fprintf(stderr,"[sc-caller] port_send(port=1) from func_%08X+0x%llX data=0x%08X/0x%08X/0x%08X\n",
                 bg,(unsigned long long)(tgt-bh),(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],(uint32_t)ctx->gpr[6]); } }
+    if (g_ps3_syscall_hook && g_ps3_syscall_hook(ctx, num)) return;
     switch (num) {
     case 352: {   /* sys_memory_get_user_memory_size(sys_memory_info_t* info)
                    * info = { u32 total_user_memory; u32 available_user_memory } */

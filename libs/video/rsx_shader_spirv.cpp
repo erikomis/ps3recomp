@@ -445,3 +445,60 @@ extern "C" void rsx_hlsl_to_spirv_cache_stats(RsxSpirvCacheStats* out)
 extern "C" void rsx_hlsl_to_spirv_cache_reset(void) {}
 
 #endif
+
+/* See rsx_shader_spirv.h. Plain word surgery: built with or without glslang. */
+extern "C" int rsx_spirv_place_input_attachments(u32* w, u32* nwords, u32 max_words,
+                                                 u32 set, u32* index_mask)
+{
+    enum { OP_DECORATE = 71, DEC_BINDING = 33, DEC_SET = 34, DEC_INPUT_ATTACHMENT_INDEX = 43 };
+    if (index_mask) *index_mask = 0;
+    if (!w || !nwords) return -1;
+    u32 n = *nwords;
+    if (n < 5 || w[0] != 0x07230203u) return -1;
+    /* At most a handful of subpass inputs: (id, index, has binding, has set). */
+    enum { MAX_IN = 8 };
+    u32 id[MAX_IN], idx[MAX_IN], have[MAX_IN], count = 0, mask = 0;
+    for (u32 i = 5; i < n; ) {
+        const u32 wc = w[i] >> 16, op = w[i] & 0xFFFFu;
+        if (!wc || i + wc > n) return -1;
+        if (op == OP_DECORATE && wc >= 4 && w[i + 2] == DEC_INPUT_ATTACHMENT_INDEX) {
+            if (count == MAX_IN || w[i + 3] >= RSX_SPIRV_FBFETCH_MAX) return -1;
+            id[count] = w[i + 1]; idx[count] = w[i + 3]; have[count] = 0; count++;
+            mask |= 1u << w[i + 3];
+        }
+        i += wc;
+    }
+    if (!count) return 0;
+    for (u32 i = 5; i < n; ) {
+        const u32 wc = w[i] >> 16, op = w[i] & 0xFFFFu;
+        if (op == OP_DECORATE && wc >= 4 && (w[i + 2] == DEC_BINDING || w[i + 2] == DEC_SET))
+            for (u32 k = 0; k < count; k++) {
+                if (id[k] != w[i + 1]) continue;
+                if (w[i + 2] == DEC_BINDING) { w[i + 3] = idx[k]; have[k] |= 1u; }
+                else                         { w[i + 3] = set;    have[k] |= 2u; }
+            }
+        i += wc;
+    }
+    /* A decoration the front end left out goes in after the index's own. */
+    for (u32 i = 5; i < n; ) {
+        const u32 wc = w[i] >> 16, op = w[i] & 0xFFFFu;
+        u32 step = wc;
+        if (op == OP_DECORATE && wc >= 4 && w[i + 2] == DEC_INPUT_ATTACHMENT_INDEX)
+            for (u32 k = 0; k < count; k++) {
+                if (id[k] != w[i + 1]) continue;
+                for (u32 bit = 1; bit <= 2; bit++) {
+                    if (have[k] & bit) continue;
+                    if (n + 4u > max_words) return -1;
+                    memmove(&w[i + step + 4], &w[i + step], (size_t)(n - i - step) * sizeof *w);
+                    w[i + step] = (4u << 16) | OP_DECORATE; w[i + step + 1] = id[k];
+                    w[i + step + 2] = (bit == 1u) ? (u32)DEC_BINDING : (u32)DEC_SET;
+                    w[i + step + 3] = (bit == 1u) ? idx[k] : set;
+                    have[k] |= bit; step += 4; n += 4;
+                }
+            }
+        i += step;
+    }
+    *nwords = n;
+    if (index_mask) *index_mask = mask;
+    return 0;
+}

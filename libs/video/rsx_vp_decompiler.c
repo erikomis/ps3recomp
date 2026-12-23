@@ -30,6 +30,7 @@
  */
 #include "rsx_vp_decompiler.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---- little-endian word read (RPCS3-capture native order) --------------- */
@@ -746,4 +747,271 @@ int rsx_vp_apply_user_clip(char* hlsl, size_t cap, u32 ops)
     memmove(hlsl + doff + dl, hlsl + doff, len + bl - doff + 1);
     memcpy(hlsl + doff, decl, dl);
     return 0;
+}
+
+/* See rsx_vp_decompiler.h. */
+int rsx_vp_screen_texcoord(const char* hlsl, u32 tc, u32* const_index)
+{
+    if (!hlsl || tc > 8u) return 0;
+    const char* mainp = strstr(hlsl, "VSOutput main(");
+    if (!mainp) return 0;
+    const char* body = strchr(mainp, '{');
+    if (!body) return 0;
+    /* The body without white space, so the match does not hang on layout. */
+    const size_t cap = strlen(body) + 1;
+    char* t = (char*)malloc(cap);
+    if (!t) return 0;
+    size_t n = 0;
+    for (const char* q = body; *q; q++)
+        if (*q != ' ' && *q != '\t' && *q != '\n' && *q != '\r') t[n++] = *q;
+    t[n] = 0;
+    int ok = 0;
+    const u32 o = 7u + tc;
+    char* end = strstr(t, "VSOutputOut;");
+    if (!end) goto done;
+    /* The epilogue hands o[0] on as the position and o[7 + tc] as the
+     * texcoord, whole. */
+    { char want[64];
+      if (!strstr(end, "float4_p=o[0];")) goto done;
+      snprintf(want, sizeof want, "Out.t%u=o[%u];", tc, o);
+      if (!strstr(end, want)) goto done; }
+    /* The program's last six statements. */
+    static const char stmt[] = "{float4_v=(float4)(";
+    char* s6[6]; int ns = 0;
+    for (char* q = end; q > t && ns < 6; ) {
+        q--;
+        if (!strncmp(q, stmt, sizeof stmt - 1)) s6[5 - ns++] = q;
+    }
+    if (ns != 6) goto done;
+    /* ... which must be at the top level of main, one after the other. */
+    { int depth = 0;
+      for (const char* q = t; q < s6[0]; q++) { if (*q == '{') depth++; else if (*q == '}') depth--; }
+      if (depth != 1) goto done; }
+    {
+        unsigned a = 0, b = 0, c = 0;
+        /* position = r[A] and r[B].x = 1 / r[A].w, in either order */
+        int form = -1;
+        if (sscanf(s6[0], "{float4_v=(float4)((r[%u]).xyzw);o[0].xyzw=_v.xyzw;}", &a) == 1 &&
+            sscanf(s6[1], "{float4_v=(float4)((1.0/((r[%*u]).wwww).x));r[%u].x=_v.x;}", &b) == 1) form = 0;
+        else if (sscanf(s6[1], "{float4_v=(float4)((r[%u]).xyzw);o[0].xyzw=_v.xyzw;}", &a) == 1 &&
+                 sscanf(s6[0], "{float4_v=(float4)((1.0/((r[%*u]).wwww).x));r[%u].x=_v.x;}", &b) == 1) form = 1;
+        if (form < 0 || a >= 32u || b >= 32u || a == b) goto done;
+        if (sscanf(s6[3], "{float4_v=(float4)(vp_mul(((r[%*u]).xyxx),((vp_c[%u]).xyxx))", &c) != 1 || c >= 512u) goto done;
+        /* Now the exact text, with those three numbers. */
+        const size_t wcap = 1024;
+        char* want = (char*)malloc(wcap);
+        if (!want) goto done;
+        char pos[96], rcp[96];
+        snprintf(pos, sizeof pos, "{float4_v=(float4)((r[%u]).xyzw);o[0].xyzw=_v.xyzw;}", a);
+        snprintf(rcp, sizeof rcp, "{float4_v=(float4)((1.0/((r[%u]).wwww).x));r[%u].x=_v.x;}", a, b);
+        snprintf(want, wcap,
+                 "%s%s"
+                 "{float4_v=(float4)(vp_mul(((r[%u]).xyxx),((r[%u]).xxxx)));r[%u].xy=_v.xy;}"
+                 "{float4_v=(float4)(vp_mul(((r[%u]).xyxx),((vp_c[%u]).xyxx))+((vp_c[%u]).zwzz));r[%u].xy=_v.xy;}"
+                 "{float4_v=(float4)((r[%u]).wwww);o[%u].z=_v.z;}"
+                 "{float4_v=(float4)(vp_mul(((r[%u]).wwww),((r[%u]).xyxx)));o[%u].xy=_v.xy;}"
+                 "VSOutputOut;",
+                 form ? rcp : pos, form ? pos : rcp, a, b, a, a, c, c, a, a, o, a, a, o);
+        const int same = !strncmp(s6[0], want, strlen(want));
+        free(want);
+        if (!same) goto done;
+        /* o[0] is written by that statement alone, o[7 + tc] by those two. */
+        u32 w0 = 0, wt = 0;
+        char name[16]; snprintf(name, sizeof name, "o[%u].", o);
+        for (const char* q = t; q < end && (q = strstr(q, "o[0].")) != NULL && q < end; q += 5) w0++;
+        for (const char* q = t; q < end && (q = strstr(q, name)) != NULL && q < end; q += strlen(name)) wt++;
+        if (w0 != 1 || wt != 2) goto done;
+        if (const_index) *const_index = c;
+        ok = 1;
+    }
+done:
+    free(t);
+    return ok;
+}
+
+/* ---- rsx_vp_screen_texcoord_w ------------------------------------------------
+ * A small data-flow check over the decompiled text. main's body, after its
+ * declarations, is a row of blocks
+ *     { float4 _v = (float4)(EXPR); DEST.mask = _v.mask; ... }
+ * each with one value and one or more writes, a write being unconditional
+ * ("r[N].m = _v.m;") or under a condition code ("if (cc...) r[N].m = _v.m;").
+ * The check names six of those blocks by what they compute and requires each
+ * operand to be the value another of them wrote, with no write in between. */
+enum { VPW_MAX_WRITES = 2048 };
+typedef struct {
+    char reg; unsigned idx; unsigned mask;   /* 'r' or 'o'; x=1 y=2 z=4 w=8 */
+    int  cond;                               /* under a condition: the value is not known */
+    const char* expr; size_t expr_len;       /* the block's EXPR */
+} vpw_write;
+
+static unsigned vpw_mask(const char* m, size_t n)
+{
+    unsigned k = 0;
+    for (size_t i = 0; i < n; i++)
+        k |= m[i] == 'x' ? 1u : m[i] == 'y' ? 2u : m[i] == 'z' ? 4u : m[i] == 'w' ? 8u : 16u;
+    return k;
+}
+
+/* The write that gave register `reg`[idx] every component in `mask` its
+ * value as seen by write `before` (an index into w[]): its index, -1 when
+ * nothing wrote any of them (the register's initial value), -2 when the
+ * components come from different writes or from a conditional one. */
+static int vpw_last(const vpw_write* w, int before, char reg, unsigned idx, unsigned mask)
+{
+    int found = -1; unsigned left = mask;
+    for (int i = before - 1; i >= 0 && left; i--) {
+        if (w[i].reg != reg || w[i].idx != idx || !(w[i].mask & left)) continue;
+        if (w[i].cond) return -2;
+        if (found >= 0 || (w[i].mask & left) != left) return -2;   /* pieces from two writes */
+        found = i; left = 0;
+    }
+    return found;
+}
+
+static int vpw_expr_is(const vpw_write* w, const char* text)
+{
+    return strlen(text) == w->expr_len && !strncmp(w->expr, text, w->expr_len);
+}
+
+/* See rsx_vp_decompiler.h. */
+int rsx_vp_screen_texcoord_w(const char* hlsl, u32 tc, u32* const_index)
+{
+    if (!hlsl || tc > 8u) return 0;
+    const char* mainp = strstr(hlsl, "VSOutput main(");
+    if (!mainp) return 0;
+    const char* body = strchr(mainp, '{');
+    if (!body) return 0;
+    const size_t cap = strlen(body) + 1;
+    char* t = (char*)malloc(cap);
+    vpw_write* w = (vpw_write*)malloc(sizeof(vpw_write) * VPW_MAX_WRITES);
+    int ok = 0, nw = 0;
+    if (!t || !w) goto done;
+    { size_t n = 0;
+      for (const char* q = body; *q; q++)
+          if (*q != ' ' && *q != '\t' && *q != '\n' && *q != '\r') t[n++] = *q;
+      t[n] = 0; }
+    const u32 o = 7u + tc;
+    char* end = strstr(t, "VSOutputOut;");
+    if (!end) goto done;
+    /* The epilogue hands o[0] on as the position (w untouched) and
+     * o[7 + tc] as the texcoord, whole. */
+    { char want[64];
+      if (!strstr(end, "float4_p=o[0];")) goto done;
+      if (!strstr(end, "Out.pos=float4(_p.xyz*vp_posscale.xyz+_p.w*vp_posoffset.xyz,_p.w);")) goto done;
+      snprintf(want, sizeof want, "Out.t%u=o[%u];", tc, o);
+      if (!strstr(end, want)) goto done; }
+    /* The blocks: from the first one to the epilogue there is nothing else. */
+    static const char head[] = "{float4_v=(float4)(";
+    char* q = strstr(t, head);
+    if (!q) goto done;
+    /* Before the first block only declarations: no register write hides there
+     * other than the [unroll] initialisers ("r[_i]=", "o[_j]="). */
+    for (const char* c = t; c < q; c++)
+        if ((c[0] == 'r' || c[0] == 'o') && c[1] == '[' && c[2] >= '0' && c[2] <= '9') {
+            const char* e = c + 2;
+            while (*e >= '0' && *e <= '9') e++;
+            if (e[0] != ']' || e[1] != ';') goto done;     /* "float4 r[32];" and "float4 o[16];" only */
+        }
+    while (q < end) {
+        if (strncmp(q, head, sizeof head - 1)) goto done;          /* something that is not a block */
+        const char* expr = q + sizeof head - 1;
+        const char* semi = strchr(expr, ';');
+        if (!semi || semi >= end || semi == expr || semi[-1] != ')') goto done;
+        const size_t expr_len = (size_t)(semi - 1 - expr);
+        /* The writes, up to the block's closing brace. Every piece must be
+         * one the decompiler writes: "_v=saturate(_v)" (first; the value is
+         * then not EXPR and no proof statement may be this block), a store
+         * "X[N].m=_v.m" or a predicated one "if(cc[K].c<op>0.0)X[N].c=_v.c",
+         * X one of r, o, cc. */
+        const char* c = semi + 1;
+        int unknown = 0;
+        if (!strncmp(c, "_v=saturate(_v);", 16)) { unknown = 1; c += 16; }
+        while (*c && *c != '}') {
+            const char* stmt_end = strchr(c, ';');
+            if (!stmt_end || stmt_end >= end) goto done;
+            int cond = unknown;
+            const char* d = c;
+            if (!strncmp(d, "if(cc[", 6)) {
+                unsigned k = 0; int used = 0; char sw[4], op[4];
+                if (sscanf(d, "if(cc[%u].%1[xyzw]%2[<=>!]0.0)%n", &k, sw, op, &used) != 3 || !used || k > 1u) goto done;
+                cond = 1; d += used;
+            }
+            if (!strncmp(d, "cc[", 3)) {
+                unsigned idx = 0; int used = 0; char m1[8], m2[8];
+                if (sscanf(d, "cc[%u].%4[xyzw]=_v.%4[xyzw]%n", &idx, m1, m2, &used) != 3 ||
+                    d + used != stmt_end || strcmp(m1, m2)) goto done;
+            } else if ((d[0] == 'r' || d[0] == 'o') && d[1] == '[') {
+                unsigned idx = 0; int used = 0; char m1[8], m2[8];
+                if (sscanf(d + 1, "[%u].%4[xyzw]=_v.%4[xyzw]%n", &idx, m1, m2, &used) != 3 ||
+                    d + 1 + used != stmt_end || strcmp(m1, m2)) goto done;
+                if (nw >= VPW_MAX_WRITES) goto done;
+                w[nw].reg = d[0]; w[nw].idx = idx; w[nw].mask = vpw_mask(m1, strlen(m1));
+                w[nw].cond = cond; w[nw].expr = expr; w[nw].expr_len = expr_len;
+                if (w[nw].mask & 16u) goto done;
+                nw++;
+            } else goto done;
+            c = stmt_end + 1;
+        }
+        if (*c != '}') goto done;
+        q = (char*)c + 1;
+    }
+    if (q != end) goto done;
+    {
+        /* S5: o[7 + tc].xy, written once and by one unconditional write;
+         * no other write touches its x or y. */
+        int s5 = -1;
+        for (int i = 0; i < nw; i++)
+            if (w[i].reg == 'o' && w[i].idx == o && (w[i].mask & 3u)) { if (s5 >= 0) goto done; s5 = i; }
+        if (s5 < 0 || w[s5].cond || w[s5].mask != 3u) goto done;
+        unsigned A = 0, B = 0; int used = 0;
+        char text[160];
+        if (sscanf(w[s5].expr, "vp_mul(((r[%u]).wwww),((r[%u]).xyxx))%n", &A, &B, &used) != 2 ||
+            (size_t)used != w[s5].expr_len || A >= 32u || B >= 32u) goto done;
+        /* S4: r[B].xy = r[E].xy * c.xy + c.zw */
+        const int s4 = vpw_last(w, s5, 'r', B, 3u);
+        if (s4 < 0 || w[s4].mask != 3u) goto done;
+        unsigned E = 0, C = 0, C2 = 0;
+        if (sscanf(w[s4].expr, "vp_mul(((r[%u]).xyxx),((vp_c[%u]).xyxx))+((vp_c[%u]).zwzz)%n", &E, &C, &C2, &used) != 3 ||
+            (size_t)used != w[s4].expr_len || E >= 32u || C != C2 || C >= 512u) goto done;
+        snprintf(text, sizeof text, "vp_mul(((r[%u]).xyxx),((vp_c[%u]).xyxx))+((vp_c[%u]).zwzz)", E, C, C);
+        if (!vpw_expr_is(&w[s4], text)) goto done;
+        /* S3: r[E].xy = r[F].xy * r[D].k (k one component) */
+        const int s3 = vpw_last(w, s4, 'r', E, 3u);
+        if (s3 < 0 || w[s3].mask != 3u) goto done;
+        unsigned F = 0, D = 0; char kk[8];
+        if (sscanf(w[s3].expr, "vp_mul(((r[%u]).xyxx),((r[%u]).%4[xyzw]))%n", &F, &D, kk, &used) != 3 ||
+            (size_t)used != w[s3].expr_len || F >= 32u || D >= 32u || strlen(kk) != 4 ||
+            kk[1] != kk[0] || kk[2] != kk[0] || kk[3] != kk[0]) goto done;
+        const unsigned kbit = vpw_mask(kk, 1);
+        /* S2: r[D].k = 1 / r[G].w */
+        const int s2 = vpw_last(w, s3, 'r', D, kbit);
+        if (s2 < 0 || w[s2].mask != kbit) goto done;
+        unsigned G = 0;
+        if (sscanf(w[s2].expr, "(1.0/((r[%u]).wwww).x)%n", &G, &used) != 1 || (size_t)used != w[s2].expr_len || G >= 32u) goto done;
+        /* S0: o[0] = r[P], its only write. */
+        int s0 = -1;
+        for (int i = 0; i < nw; i++)
+            if (w[i].reg == 'o' && w[i].idx == 0u) { if (s0 >= 0) goto done; s0 = i; }
+        if (s0 < 0 || w[s0].cond || w[s0].mask != 15u) goto done;
+        unsigned P = 0;
+        if (sscanf(w[s0].expr, "(r[%u]).xyzw%n", &P, &used) != 1 || (size_t)used != w[s0].expr_len || P >= 32u) goto done;
+        /* The operands are the position's own components: the same register,
+         * and the same write behind them as behind what o[0] took. A
+         * component nothing wrote (-1) is the initial zero in both places;
+         * -2 (mixed or conditional) never passes. */
+        if (A != P || G != P || F != P) goto done;
+        const int pw = vpw_last(w, s0, 'r', P, 8u);
+        const int px = vpw_last(w, s0, 'r', P, 1u), py = vpw_last(w, s0, 'r', P, 2u);
+        if (pw == -2 || px == -2 || py == -2) goto done;
+        if (vpw_last(w, s5, 'r', A, 8u) != pw) goto done;      /* the w that multiplies back */
+        if (vpw_last(w, s2, 'r', G, 8u) != pw) goto done;      /* the w that divides */
+        if (vpw_last(w, s3, 'r', F, 1u) != px || vpw_last(w, s3, 'r', F, 2u) != py) goto done;   /* clip.xy */
+        /* The reciprocal the product at S3 used is S2's, and the screen
+         * coordinate S5 used is S4's: vpw_last gave exactly those. */
+        if (const_index) *const_index = C;
+        ok = 1;
+    }
+done:
+    free(t); free(w);
+    return ok;
 }

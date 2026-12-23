@@ -63,6 +63,7 @@
 #include "rsx_draw_engine.h"
 #include "metal_frame_rate.h"   /* portable bounded present-rate statistics */
 #include "rsx_present_thread.h"
+#include "rsx_vk_dc_bloom.h"      /* VK_DC_BLOOM */
 #include "../../include/ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: GPU fence waits */
 #include "vulkan/rsx_vk_fallback_vert.spv.h"
 #include "vulkan/rsx_vk_fallback_frag.spv.h"
@@ -264,6 +265,7 @@ typedef struct vk_state {
     int              depth_bounds_ok; /* depthBounds enabled                */
     int              depth_clamp_ok;  /* depthClamp enabled                 */
     int              indep_blend_ok;  /* independentBlend: per-target MRT state */
+    int              roaa_ok;         /* rasterization-order colour attachment access enabled (vk_fbf_mode) */
     u32              max_dim;         /* maxImageDimension2D of the device  */
     int              windowed;
 #ifdef _WIN32
@@ -301,6 +303,57 @@ typedef struct vk_state {
 static vk_state s_vk;
 
 #define VK_LOG(...)  fprintf(stderr, "[RSX vulkan] " __VA_ARGS__)
+
+/* ---- framebuffer fetch (rsx_draw_backend.fbfetch; from the inFAMOUS 1 port) --
+ * A read-modify-write draw (a decal blending by hand) samples the colour
+ * target it writes. The engine hands it a copy of the whole target taken just
+ * before the draw (vk_eng_color_snapshot): ~130 copies a frame at inFAMOUS
+ * 2's pier, each one ending the open render pass (an Adreno store and reload
+ * of every attachment). When the pixel program reads the target at the
+ * fragment's own pixel the engine rewrites it to a SubpassInput
+ * (rsx_fp_apply_fbfetch) and this backend binds the colour attachment as an
+ * input attachment of the same subpass, in layout GENERAL: no copy, and the
+ * pass stays open.
+ *
+ * Reads see earlier draws' writes either through
+ * VK_EXT/ARM_rasterization_order_attachment_access when the device has it
+ * (no command between draws), or through the standard Vulkan 1.0 route: a
+ * BY_REGION subpass self-dependency and a pipeline barrier before each
+ * fetching draw.
+ *
+ * VK_FBFETCH: unset or 0 off (the engine keeps the copies, nothing below is
+ * created and every pass is as before); 1 on, and a (format, target count)
+ * class of render passes carries the input attachment references for good
+ * once a fetching pipeline is built for it, so fetching and ordinary draws
+ * share one pass; 2 on, with only the fetching pipelines in such passes (a
+ * pass break where they alternate with ordinary draws, but ordinary passes
+ * keep COLOR_ATTACHMENT_OPTIMAL). Read once.
+ * VK_FBFETCH_RASTER_ORDER=0: the barrier route even where the extension is. */
+#define VK_ROAA_EXT_NAME      "VK_EXT_rasterization_order_attachment_access"
+#define VK_ROAA_ARM_NAME      "VK_ARM_rasterization_order_attachment_access"
+#define VK_ROAA_FEATURES_TYPE ((VkStructureType)1000342000)
+#define VK_ROAA_BLEND_FLAG    0x00000001u   /* VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT */
+#define VK_ROAA_SUBPASS_FLAG  0x00000010u   /* VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT */
+typedef struct { VkStructureType sType; void* pNext; VkBool32 color, depth, stencil; } vk_roaa_features;
+static int vk_fbf_mode(void)
+{
+#ifdef RSX_BE_INFAMOUS_ENGINE
+    static int mode = -1;
+    if (mode < 0) {
+        const char* e = getenv("VK_FBFETCH");
+        mode = (e && *e) ? atoi(e) : 0;
+        if (mode < 0 || mode > 2) mode = 0;
+    }
+    return mode;
+#else
+    return 0;   /* only the inFAMOUS engine asks (rsx_draw_backend.fbfetch) */
+#endif
+}
+static int vk_fbf_raster_order_wanted(void)
+{
+    const char* e = getenv("VK_FBFETCH_RASTER_ORDER");
+    return vk_fbf_mode() && !(e && e[0] == '0');
+}
 #define VK_CHECK(call, what)                                               \
     do { VkResult r_ = (call);                                             \
          if (r_ != VK_SUCCESS) {                                           \
@@ -767,6 +820,27 @@ static void vk_eb_wait_inflight(void);   /* every batch submitted and not yet wa
 /* VK_PRESENT_PROF: what made the walker wait for the GPU, per present. */
 static unsigned s_pp_fb_drops, s_pp_inflight_waits, s_pp_slot_waits, s_pp_sync_waits;
 static double s_pp_fence_ms;            /* walker time blocked on submit_and_wait fences */
+/* VK_PRESENT_PROF: render passes. On a tiled GPU every pass that begins with
+ * LOAD and ends with STORE moves its attachments in and out of tile memory,
+ * so what matters is how many passes a frame takes and what ends them. */
+enum { VK_PPR_BARRIER, VK_PPR_COPY_IMAGE, VK_PPR_IMAGE_TO_BUFFER, VK_PPR_BUFFER_TO_IMAGE, VK_PPR_BLIT,
+       VK_PPR_CLEAR_COLOR, VK_PPR_CLEAR_DS, VK_PPR_END_BUFFER, VK_PPR_NEW_PASS, VK_PPR__N };
+static const char* const s_pp_rp_name[VK_PPR__N] = { "barrier", "copy image", "image->buffer", "buffer->image",
+    "blit", "clear colour", "clear depth", "end of command buffer", "another pass" };
+static unsigned s_pp_rp_ops[VK_PPR__N];      /* commands of each kind recorded */
+static unsigned s_pp_rp_ended[VK_PPR__N];    /* of them, found a pass open and ended it */
+static unsigned s_pp_rp_begun, s_pp_rp_clear_begun, s_pp_rp_draws, s_pp_csnaps, s_pp_dsnaps, s_pp_sub_submits;
+static unsigned s_pp_fbf;        /* draws that read their own target as an input attachment */
+static unsigned s_pp_fbf_barriers;   /* of them, preceded by the self-dependency barrier */
+static struct { int line; unsigned n; } s_pp_rsites[8];
+static void vk_pp_rsite(int line)
+{
+    s_pp_rp_begun++;
+    for (int i = 0; i < 8; i++) {
+        if (s_pp_rsites[i].line == line) { s_pp_rsites[i].n++; return; }
+        if (!s_pp_rsites[i].line) { s_pp_rsites[i].line = line; s_pp_rsites[i].n = 1; return; }
+    }
+}
 static int vk_eb_active(void);       /* batching decided on and on */
 /* VK_INIT_BATCH=0: new targets clear in a submission of their own again. */
 static int vk_init_batch_on(void)
@@ -969,16 +1043,24 @@ static void vk_rp_break_chain(VkCommandBuffer cb)
     vk_rp_close_on(cb);
     if (cb == s_rp.cb) s_rp.last_fb = VK_NULL_HANDLE;
 }
+/* The same two, counted by what was recorded (VK_PRESENT_PROF). */
+static inline void vk_rp_count(VkCommandBuffer cb, int why)
+{
+    s_pp_rp_ops[why]++;
+    if (s_rp.open && cb == s_rp.cb) s_pp_rp_ended[why]++;
+}
+static inline void vk_rp_break_chain_r(VkCommandBuffer cb, int why) { vk_rp_count(cb, why); vk_rp_break_chain(cb); }
+static inline void vk_rp_close_on_r(VkCommandBuffer cb, int why, int line) { vk_rp_count(cb, why); vk_pp_rsite(line); vk_rp_close_on(cb); }
 static void vk_rp_forget(VkCommandBuffer cb) { if (cb == s_rp.cb) { s_rp.open = 0; s_rp.last_fb = VK_NULL_HANDLE; } }
-#define pvkCmdPipelineBarrier(cb, ...)       (vk_rp_break_chain(cb), pvkCmdPipelineBarrier(cb, __VA_ARGS__))
-#define pvkCmdCopyImage(cb, ...)             (vk_rp_break_chain(cb), pvkCmdCopyImage(cb, __VA_ARGS__))
-#define pvkCmdCopyImageToBuffer(cb, ...)     (vk_rp_break_chain(cb), pvkCmdCopyImageToBuffer(cb, __VA_ARGS__))
-#define pvkCmdCopyBufferToImage(cb, ...)     (vk_rp_break_chain(cb), pvkCmdCopyBufferToImage(cb, __VA_ARGS__))
-#define pvkCmdBlitImage(cb, ...)             (vk_rp_break_chain(cb), pvkCmdBlitImage(cb, __VA_ARGS__))
-#define pvkCmdClearColorImage(cb, ...)       (vk_rp_break_chain(cb), pvkCmdClearColorImage(cb, __VA_ARGS__))
-#define pvkCmdClearDepthStencilImage(cb, ...) (vk_rp_break_chain(cb), pvkCmdClearDepthStencilImage(cb, __VA_ARGS__))
-#define pvkCmdBeginRenderPass(cb, ...)       (vk_rp_close_on(cb), pvkCmdBeginRenderPass(cb, __VA_ARGS__))
-#define pvkEndCommandBuffer(cb)              (vk_rp_break_chain(cb), pvkEndCommandBuffer(cb))
+#define pvkCmdPipelineBarrier(cb, ...)       (vk_rp_break_chain_r(cb, VK_PPR_BARRIER), pvkCmdPipelineBarrier(cb, __VA_ARGS__))
+#define pvkCmdCopyImage(cb, ...)             (vk_rp_break_chain_r(cb, VK_PPR_COPY_IMAGE), pvkCmdCopyImage(cb, __VA_ARGS__))
+#define pvkCmdCopyImageToBuffer(cb, ...)     (vk_rp_break_chain_r(cb, VK_PPR_IMAGE_TO_BUFFER), pvkCmdCopyImageToBuffer(cb, __VA_ARGS__))
+#define pvkCmdCopyBufferToImage(cb, ...)     (vk_rp_break_chain_r(cb, VK_PPR_BUFFER_TO_IMAGE), pvkCmdCopyBufferToImage(cb, __VA_ARGS__))
+#define pvkCmdBlitImage(cb, ...)             (vk_rp_break_chain_r(cb, VK_PPR_BLIT), pvkCmdBlitImage(cb, __VA_ARGS__))
+#define pvkCmdClearColorImage(cb, ...)       (vk_rp_break_chain_r(cb, VK_PPR_CLEAR_COLOR), pvkCmdClearColorImage(cb, __VA_ARGS__))
+#define pvkCmdClearDepthStencilImage(cb, ...) (vk_rp_break_chain_r(cb, VK_PPR_CLEAR_DS), pvkCmdClearDepthStencilImage(cb, __VA_ARGS__))
+#define pvkCmdBeginRenderPass(cb, ...)       (vk_rp_close_on_r(cb, VK_PPR_NEW_PASS, __LINE__), pvkCmdBeginRenderPass(cb, __VA_ARGS__))
+#define pvkEndCommandBuffer(cb)              (vk_rp_break_chain_r(cb, VK_PPR_END_BUFFER), pvkEndCommandBuffer(cb))
 /* Redundant-state filter for the engine's draws (VK_STATE_FILTER, on unless
  * 0). Each engine draw used to bind its pipeline, set six dynamic states and
  * bind its descriptor set, vertex and index buffers, changed or not; on
@@ -997,6 +1079,7 @@ static struct {
     u32 sref; float blend[4]; float db[2]; float bias[2];
     VkPipelineLayout lay; VkDescriptorSet set; u32 dyn[2];
     VkDescriptorSet uset;                 /* VK_SET_SPLIT: set 0 */
+    VkDescriptorSet fset;                 /* the input attachments' set (vk_fbf_set), under `lay` */
     VkBuffer vb; VkDeviceSize voff;
     VkBuffer ib; VkDeviceSize ioff;
     u8 have_vb, have_ib;
@@ -1035,6 +1118,15 @@ static struct {
     int failed;
 } s_sq = { .on = -1, .mu = PTHREAD_MUTEX_INITIALIZER,
            .cv_work = PTHREAD_COND_INITIALIZER, .cv_done = PTHREAD_COND_INITIALIZER };
+/* VK_PRESENT_PROF: the submit thread's time inside vkQueueSubmit (written
+ * under s_sq.mu; s_sq_prof is set once, before the thread starts). */
+static int s_sq_prof;
+static double s_sq_submit_ms;
+static double vk_sq_ms_now(void)
+{
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
 static void* vk_sq_main(void* arg)
 {
     (void)arg;
@@ -1045,10 +1137,13 @@ static void* vk_sq_main(void* arg)
         pthread_mutex_unlock(&s_sq.mu);
         VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                             .commandBufferCount = 1, .pCommandBuffers = &cb };
+        const double w0 = s_sq_prof ? vk_sq_ms_now() : 0.0;
         pthread_mutex_lock(&s_vk.queue_mu);
         const VkResult r = pvkQueueSubmit(s_vk.queue, 1, &si, VK_NULL_HANDLE);
         pthread_mutex_unlock(&s_vk.queue_mu);
+        const double w1 = s_sq_prof ? vk_sq_ms_now() : 0.0;
         pthread_mutex_lock(&s_sq.mu);
+        s_sq_submit_ms += w1 - w0;
         if (r != VK_SUCCESS) s_sq.failed++;
         s_sq.done++;
         pthread_cond_broadcast(&s_sq.cv_done);
@@ -1060,25 +1155,65 @@ static int vk_sq_enabled(void)
     if (s_sq.on < 0) {
         const char* e = getenv("VK_SUBMIT_THREAD");
         s_sq.on = !(e && *e == '0');
+        { const char* pp = getenv("VK_PRESENT_PROF"); s_sq_prof = pp && *pp && *pp != '0'; }
         if (s_sq.on && pthread_create(&s_sq.th, NULL, vk_sq_main, NULL) != 0) s_sq.on = 0;
         if (s_sq.on) pthread_detach(s_sq.th);
         VK_LOG("submit thread for draw sub-buffers: %s\n", s_sq.on ? "on" : "off");
     }
     return s_sq.on;
 }
+/* VK_PRESENT_PROF: where the walker itself waits on the queue, in ms -- [0]
+ * the submit thread's ring full (vk_sq_push), [1] waiting for the submit
+ * thread to hand over what it holds (vk_sq_drain), [2] the walker's own
+ * vkQueueSubmit calls; and [3] the submit thread's time inside vkQueueSubmit
+ * (its own thread, under s_sq.mu). With the fence figure these say whether a
+ * frame's time went to the GPU queue or to recording. */
+static double s_pp_qwait_ms[4];
+static int vk_pp_on(void);
+static double vk_pp_ms_now(void)
+{
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+/* VK_SUBMIT_WAKE_EVERY=<n> (default 2; 1 = wake per sub-buffer, as before):
+ * the submit thread sleeps between sub-buffers, so every hand-over was a
+ * futex wake -- pthread_cond_signal alone was 4.7% of the RSX thread in
+ * inFAMOUS on the SM8735 (~2100 wakes a second). The thread is now woken
+ * only once <n> sub-buffers are waiting; one that is already awake takes
+ * each as it finishes the last, and every path that needs the queue's order
+ * (vk_sq_drain: any other submit, a present, a wait-idle) wakes it first, so
+ * the queue still sees every command buffer, in the same order, one per
+ * vkQueueSubmit. Only the moment an odd sub-buffer reaches the GPU moves, by
+ * at most the next <n>-1 sub-buffers' recording time. (From the inFAMOUS 1
+ * port, same name.) */
+static u32 vk_sq_wake_every(void)
+{
+    static int n = -1;
+    if (n < 0) {
+        const char* e = getenv("VK_SUBMIT_WAKE_EVERY");
+        n = (e && atoi(e) > 0) ? atoi(e) : 2;
+        if (n > (int)(VK_SQ_CAP / 2u)) n = (int)(VK_SQ_CAP / 2u);
+        VK_LOG("submit thread: woken every %d sub-buffer(s)\n", n);
+    }
+    return (u32)n;
+}
 /* Hand an ended command buffer to the submit thread (no fence). */
 static void vk_sq_push(VkCommandBuffer cb)
 {
+    const u32 every = vk_sq_wake_every();
     pthread_mutex_lock(&s_sq.mu);
     if (s_sq.put - s_sq.done >= VK_SQ_CAP) {   /* ring full: PS3_FTRACE span, a = 4 */
         const int ft = PS3_FT_ON();
         const uint64_t t0 = ft ? ps3_ft_now() : 0;
+        const double w0 = vk_pp_on() ? vk_pp_ms_now() : 0.0;
+        pthread_cond_signal(&s_sq.cv_work);
         while (s_sq.put - s_sq.done >= VK_SQ_CAP) pthread_cond_wait(&s_sq.cv_done, &s_sq.mu);
+        if (w0 != 0.0) s_pp_qwait_ms[0] += vk_pp_ms_now() - w0;
         if (ft) ps3_ft_span(PS3_FT_GPU_WAIT, 0, 4, 0, t0, ps3_ft_now());
     }
     s_sq.q[s_sq.put % VK_SQ_CAP] = cb;
     s_sq.put++;
-    pthread_cond_signal(&s_sq.cv_work);
+    if (s_sq.put - s_sq.done >= every) pthread_cond_signal(&s_sq.cv_work);
     pthread_mutex_unlock(&s_sq.mu);
 }
 /* Wait until everything handed over has reached the queue. */
@@ -1086,6 +1221,13 @@ static void vk_sq_drain(void)
 {
     if (s_sq.on <= 0) return;
     pthread_mutex_lock(&s_sq.mu);
+    /* A sub-buffer may be waiting unannounced (VK_SUBMIT_WAKE_EVERY). */
+    if (s_sq.done != s_sq.put) pthread_cond_signal(&s_sq.cv_work);
+    if (s_sq.done != s_sq.put && vk_pp_on()) {
+        const double w0 = vk_pp_ms_now();
+        while (s_sq.done != s_sq.put) pthread_cond_wait(&s_sq.cv_done, &s_sq.mu);
+        s_pp_qwait_ms[1] += vk_pp_ms_now() - w0;
+    }
     while (s_sq.done != s_sq.put) pthread_cond_wait(&s_sq.cv_done, &s_sq.mu);
     if (s_sq.failed) { VK_LOG("vkQueueSubmit (sub-batch, submit thread) failed %d time(s)\n", s_sq.failed);
                        s_sq.failed = 0; }
@@ -1099,9 +1241,11 @@ static VkResult vk_queue_submit(const VkSubmitInfo* si, VkFence fence)
     const int ft = PS3_FT_ON();
     const uint64_t t0 = ft ? ps3_ft_now() : 0;
     vk_sq_drain();
+    const double w0 = vk_pp_on() ? vk_pp_ms_now() : 0.0;
     pthread_mutex_lock(&s_vk.queue_mu);
     const VkResult r = pvkQueueSubmit(s_vk.queue, 1, si, fence);
     pthread_mutex_unlock(&s_vk.queue_mu);
+    if (w0 != 0.0) s_pp_qwait_ms[2] += vk_pp_ms_now() - w0;
     if (ft) {
         const uint64_t t1 = ps3_ft_now();
         if (t1 - t0 >= ps3_ft_min_ns()) ps3_ft_span(PS3_FT_GPU_WAIT, 0, 3, 0, t0, t1);
@@ -2835,8 +2979,43 @@ static void vk_pp_note(void)
                    last > 0.0 ? (now - last) / s_pp_n : 0.0, s_pp_fence_ms / s_pp_n, s_ts.gpu_ms / s_pp_n);
             last = now; s_pp_fence_ms = 0.0; s_ts.gpu_ms = 0.0;
         }
+        {   /* the walker's other queue waits (the fence figure above starts after them) */
+            pthread_mutex_lock(&s_sq.mu);
+            const double sq = s_sq_submit_ms; s_sq_submit_ms = 0.0;
+            pthread_mutex_unlock(&s_sq.mu);
+            VK_LOG("present profile: walker ms a frame: submit ring full %.2f, waiting for the submit thread %.2f, "
+                   "its own vkQueueSubmit %.2f; submit thread inside vkQueueSubmit %.2f\n",
+                   s_pp_qwait_ms[0] / s_pp_n, s_pp_qwait_ms[1] / s_pp_n, s_pp_qwait_ms[2] / s_pp_n, sq / s_pp_n);
+            s_pp_qwait_ms[0] = s_pp_qwait_ms[1] = s_pp_qwait_ms[2] = 0.0;
+        }
         memset(s_pp_fsites, 0, sizeof s_pp_fsites);
         s_dq_deferred = 0;
+        /* Render passes: how many a frame, begun where, and what ended them
+         * (kind: commands recorded / of them ending an open pass). */
+        o = 0;
+        for (int i = 0; i < 8 && s_pp_rsites[i].line && o < 200; i++)
+            o += snprintf(buf + o, sizeof buf - (size_t)o, " %d:%.1f", s_pp_rsites[i].line,
+                          (double)s_pp_rsites[i].n / s_pp_n);
+        buf[o < (int)sizeof buf ? o : (int)sizeof buf - 1] = 0;
+        VK_LOG("present profile: %.1f render passes a frame (%.1f begin with a clear), %.1f draws per pass, "
+               "begun by line:%s; %.1f sub-buffer submits, %.1f colour snapshots, %.1f depth snapshots\n",
+               (double)s_pp_rp_begun / s_pp_n, (double)s_pp_rp_clear_begun / s_pp_n,
+               s_pp_rp_begun ? (double)s_pp_rp_draws / s_pp_rp_begun : 0.0, buf,
+               (double)s_pp_sub_submits / s_pp_n, (double)s_pp_csnaps / s_pp_n, (double)s_pp_dsnaps / s_pp_n);
+        if (vk_fbf_mode())
+            VK_LOG("present profile: framebuffer fetch: %.1f draws a frame read their own target as an input attachment "
+                   "(%.1f behind a barrier), %.1f colour snapshots left\n",
+                   (double)s_pp_fbf / s_pp_n, (double)s_pp_fbf_barriers / s_pp_n, (double)s_pp_csnaps / s_pp_n);
+        s_pp_fbf = s_pp_fbf_barriers = 0;
+        o = 0;
+        for (int i = 0; i < VK_PPR__N && o < 220; i++)
+            o += snprintf(buf + o, sizeof buf - (size_t)o, " %s %.1f/%.1f;", s_pp_rp_name[i],
+                          (double)s_pp_rp_ops[i] / s_pp_n, (double)s_pp_rp_ended[i] / s_pp_n);
+        buf[o < (int)sizeof buf ? o : (int)sizeof buf - 1] = 0;
+        VK_LOG("present profile: per frame, recorded / ended an open pass:%s\n", buf);
+        memset(s_pp_rsites, 0, sizeof s_pp_rsites);
+        memset(s_pp_rp_ops, 0, sizeof s_pp_rp_ops); memset(s_pp_rp_ended, 0, sizeof s_pp_rp_ended);
+        s_pp_rp_begun = s_pp_rp_clear_begun = s_pp_rp_draws = s_pp_csnaps = s_pp_dsnaps = s_pp_sub_submits = 0;
     }
     s_pp_fb_drops = s_pp_inflight_waits = s_pp_slot_waits = s_pp_sync_waits = 0;
     s_pp[0] = s_pp[1] = s_pp[2] = s_pp[3] = 0.0;
@@ -3618,7 +3797,9 @@ static u32 vk_eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 
     vk_eng_obj* o = &s_eobj[hd];
     if (vk_create_image(&o->im, vf, w, h,
                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                        /* a draw may read it as its own input attachment (vk_fbf_mode) */
+                        (vk_fbf_mode() ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0),
                         VK_IMAGE_ASPECT_COLOR_BIT)) {
         vk_destroy_image(&o->im); return 0;
     }
@@ -4570,6 +4751,7 @@ static void vk_eng_snapshot_pool_drain(void)
 static u32 vk_eng_color_snapshot(void* user, u32 surface)
 {
     (void)user;
+    s_pp_csnaps++;
     vk_clr_resolve(surface);
     vk_eng_obj* const t = (vk_eng_obj*)vk_eng_get(surface, VK_ENG_COLOR);
     if (!t || t->snapshot) return 0;
@@ -4701,6 +4883,7 @@ static u32 vk_eng_color_snapshot_rect(void* user, u32 surface, u32 w, u32 h)
  * invalidates and asks again; it goes when the depth target goes. */
 static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
 {
+    s_pp_dsnaps++;
     vk_clr_resolve(depth);
     vk_eng_obj* z = vk_eng_get(depth, VK_ENG_DEPTH);
     if (!z) return 0;
@@ -4875,6 +5058,7 @@ typedef struct vk_eng_pipe {
     VkFormat            rt_fmt;          /* picks the render pass it is built against */
     u32                 cube_mask;       /* TextureCube and Texture3D units: the split set layout */
     u32                 vol_mask;        /* the Texture3D ones among them */
+    u32                 fbf_mask;        /* colour attachments the pixel program reads (vk_fbf_mode) */
     VkPipeline          variant[VK_ENG_TOPOLOGIES];
     unsigned long long  vs_key, fs_key;  /* the SPIR-V cache file names (vk_eng_hlsl_key) */
 } vk_eng_pipe;
@@ -4953,8 +5137,21 @@ static int vk_pipe_guard_skipped(unsigned long long vs, unsigned long long fs)
 }
 
 static struct {
-    VkRenderPass rp[VK_ENG_RT_FORMATS][RSX_BE_MAX_COLOR_TARGETS + 1][64]; /* [fmt][n][clear_mask] */
-    struct { u32 key[RSX_BE_MAX_COLOR_TARGETS + 1]; VkFramebuffer fb; } fb[VK_ENG_FB_CACHE];
+    /* [kind][fmt][n][clear_mask]; kind 1: the colour attachments are input
+     * attachments too (framebuffer fetch, vk_fbf_mode). */
+    VkRenderPass rp[2][VK_ENG_RT_FORMATS][RSX_BE_MAX_COLOR_TARGETS + 1][64];
+    /* key: the colour handles, the depth key, the render pass kind. fset: a
+     * kind-1 framebuffer's input attachment set (vk_fbf_set), or NULL. */
+    struct { u32 key[RSX_BE_MAX_COLOR_TARGETS + 2]; VkFramebuffer fb; VkDescriptorSet fset; } fb[VK_ENG_FB_CACHE];
+    /* Framebuffer fetch: which (format, target count) classes draw all their
+     * passes as kind 1 (VK_FBFETCH=1); the input attachments' set layout
+     * (binding k = colour attachment k), the pool its sets come from, and the
+     * pipeline layouts that end in it, by [VK_SET_SPLIT][cube layout]. */
+    u8                    fbf_class[VK_ENG_RT_FORMATS][RSX_BE_MAX_COLOR_TARGETS + 1];
+    VkDescriptorSetLayout fbf_layout;
+    VkDescriptorPool      fbf_pool;
+    u32                   fbf_sets;
+    VkPipelineLayout      fbf_pl[2][2];
     u32          fb_count;
     vk_image     scratch_depth;                          /* when no zeta is bound */
     u32          scratch_w, scratch_h;
@@ -5107,18 +5304,25 @@ static int vk_rp_clear_op_on(void)
     }
     return on;
 }
-static VkRenderPass vk_eng_render_pass_ex(VkFormat cf, u32 n, u32 clear_mask)
+/* `kind` 1 (framebuffer fetch, vk_fbf_mode): every colour attachment is an
+ * input attachment of the subpass as well, index k = colour attachment k, so
+ * it stays in GENERAL inside the pass (the one layout Vulkan 1.0 allows an
+ * attachment that is both). A pass of one kind is not compatible with the
+ * other: pipelines and framebuffers are made per kind. */
+static VkRenderPass vk_eng_render_pass_ex(VkFormat cf, u32 n, u32 clear_mask, int kind)
 {
     const int fi = vk_eng_rt_index(cf);
     clear_mask &= 63u;
+    kind = kind ? 1 : 0;
     if (fi < 0 || n < 1 || n > RSX_BE_MAX_COLOR_TARGETS) return VK_NULL_HANDLE;
-    if (s_e2.rp[fi][n][clear_mask]) return s_e2.rp[fi][n][clear_mask];
+    if (s_e2.rp[kind][fi][n][clear_mask]) return s_e2.rp[kind][fi][n][clear_mask];
     const int opt = vk_opt_layout_on();
     const int sysmem = vk_force_sysmem_mode() > 0;
-    const VkImageLayout cl = opt ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    const VkImageLayout cl = (opt && !kind) ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     const VkImageLayout dl = opt ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     VkAttachmentDescription att[RSX_BE_MAX_COLOR_TARGETS + 1];
     VkAttachmentReference   cref[RSX_BE_MAX_COLOR_TARGETS];
+    VkAttachmentReference   iref[RSX_BE_MAX_COLOR_TARGETS];
     for (u32 i = 0; i <= n; i++) {
         const int is_depth = (i == n);
         const VkAttachmentLoadOp lop = is_depth
@@ -5136,18 +5340,24 @@ static VkRenderPass vk_eng_render_pass_ex(VkFormat cf, u32 n, u32 clear_mask)
             .stencilLoadOp = slop,
             .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
             .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL };
-        if (i < n) cref[i] = (VkAttachmentReference){ i, cl };
+        if (i < n) { cref[i] = (VkAttachmentReference){ i, cl }; iref[i] = cref[i]; }
     }
     VkAttachmentReference dref = { n, dl };
     VkSubpassDescription sub = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
                                  .colorAttachmentCount = n, .pColorAttachments = cref,
                                  .pDepthStencilAttachment = &dref };
+    if (kind) {
+        sub.inputAttachmentCount = n; sub.pInputAttachments = iref;
+        if (s_vk.roaa_ok) sub.flags |= (VkSubpassDescriptionFlags)VK_ROAA_SUBPASS_FLAG;
+    }
     const VkPipelineStageFlags stg = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                                      VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                                     VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+                                     VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                     (kind ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0);
     const VkAccessFlags acc = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    VkSubpassDependency deps[3];
+                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                              (kind ? VK_ACCESS_INPUT_ATTACHMENT_READ_BIT : 0);
+    VkSubpassDependency deps[4];
     u32 ndep = 0;
     if (opt) {
         deps[ndep++] = (VkSubpassDependency){
@@ -5173,17 +5383,29 @@ static VkRenderPass vk_eng_render_pass_ex(VkFormat cf, u32 n, u32 clear_mask)
                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
             .dependencyFlags = 0 };
     }
+    if (kind && !s_vk.roaa_ok) {
+        /* The barrier route: what vk_eng_draw's barrier before a fetching
+         * draw refers to. A fragment reads what earlier draws wrote at its
+         * own pixel only, hence BY_REGION. */
+        deps[ndep++] = (VkSubpassDependency){
+            .srcSubpass = 0, .dstSubpass = 0,
+            .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+            .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT };
+    }
     VkRenderPassCreateInfo rci = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
                                    .attachmentCount = n + 1, .pAttachments = att,
                                    .subpassCount = 1, .pSubpasses = &sub,
                                    .dependencyCount = ndep, .pDependencies = ndep ? deps : NULL };
-    if (pvkCreateRenderPass(s_vk.device, &rci, NULL, &s_e2.rp[fi][n][clear_mask]) != VK_SUCCESS)
-        s_e2.rp[fi][n][clear_mask] = VK_NULL_HANDLE;
-    return s_e2.rp[fi][n][clear_mask];
+    if (pvkCreateRenderPass(s_vk.device, &rci, NULL, &s_e2.rp[kind][fi][n][clear_mask]) != VK_SUCCESS)
+        s_e2.rp[kind][fi][n][clear_mask] = VK_NULL_HANDLE;
+    return s_e2.rp[kind][fi][n][clear_mask];
 }
 static VkRenderPass vk_eng_render_pass(VkFormat cf, u32 n)
 {
-    return vk_eng_render_pass_ex(cf, n, 0u);
+    return vk_eng_render_pass_ex(cf, n, 0u, 0);
 }
 
 /* Tables carried from the Metal backend, itself copied from the D3D12 live
@@ -5426,8 +5648,9 @@ static int vk_ss_patch_spirv(u32* w, u32* nwords, u32 max_words)
     return 0;
 }
 
-static int vk_eng_translate(const char* hlsl, int stage, VkShaderModule* out)
+static int vk_eng_translate(const char* hlsl, int stage, VkShaderModule* out, u32* fbf_mask)
 {
+    if (fbf_mask) *fbf_mask = 0;
     u32 words = 0;
     if (rsx_hlsl_to_spirv(hlsl, stage, s_g.spv, VK_SPV_WORDS, &words, s_g.log, sizeof s_g.log) || !words) {
         VK_LOG("engine: %s translation failed: %s\n",
@@ -5438,6 +5661,19 @@ static int vk_eng_translate(const char* hlsl, int stage, VkShaderModule* out)
         VK_LOG("engine: %s SPIR-V not as expected, set split failed\n",
                stage == RSX_SHADER_STAGE_VERTEX ? "vertex" : "fragment");
         return -1;
+    }
+    /* Framebuffer fetch: the program's SubpassInputs go to the set after the
+     * constants' and the textures', binding k = colour attachment k
+     * (vk_fbf_pipe_layout). A program that has them when this backend cannot
+     * serve them does not build; the engine then takes its copies. */
+    if (stage == RSX_SHADER_STAGE_FRAGMENT) {
+        u32 mask = 0;
+        if (rsx_spirv_place_input_attachments(s_g.spv, &words, VK_SPV_WORDS, vk_ss_on() ? 2u : 1u, &mask) ||
+            (mask && !vk_fbf_mode())) {
+            VK_LOG("engine: fragment program reads its attachments and that cannot be bound here\n");
+            return -1;
+        }
+        if (fbf_mask) *fbf_mask = mask;
     }
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                                     .codeSize = (size_t)words * 4u, .pCode = s_g.spv };
@@ -5498,6 +5734,123 @@ static VkDescriptorSetLayout vk_eng_tex_layout(int split)
 {
     if (vk_ss_on()) return split ? s_ss.ts_lay : s_ss.t_lay;
     return split ? s_e2.split_layout : s_g.set_layout;
+}
+
+/* ---- framebuffer fetch: layouts, sets, pass classes ------------------------ */
+#define VK_FBF_SETS 256u
+/* The pipeline layout of a pipeline that reads its attachments: the ordinary
+ * one's sets, then the input attachments' (binding k = colour attachment k).
+ * Its leading sets are the ordinary layout's own set layouts, so the sets
+ * vk_eng_draw binds for them are the same objects. */
+static VkPipelineLayout vk_fbf_pipe_layout(int split)
+{
+    const int ss = vk_ss_on() ? 1 : 0;
+    split = split ? 1 : 0;
+    if (s_e2.fbf_pl[ss][split]) return s_e2.fbf_pl[ss][split];
+    if (!s_e2.fbf_layout) {
+        VkDescriptorSetLayoutBinding b[RSX_SPIRV_FBFETCH_MAX];
+        for (u32 k = 0; k < RSX_SPIRV_FBFETCH_MAX; k++)
+            b[k] = (VkDescriptorSetLayoutBinding){ k, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1,
+                                                   VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+        VkDescriptorSetLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                                .bindingCount = RSX_SPIRV_FBFETCH_MAX, .pBindings = b };
+        if (pvkCreateDescriptorSetLayout(s_vk.device, &lci, NULL, &s_e2.fbf_layout) != VK_SUCCESS) {
+            s_e2.fbf_layout = VK_NULL_HANDLE; return VK_NULL_HANDLE;
+        }
+    }
+    if (!ss && split && !vk_eng_split_layout()) return VK_NULL_HANDLE;
+    VkDescriptorSetLayout sets[3]; u32 ns = 0;
+    if (ss) sets[ns++] = s_ss.u_lay;
+    sets[ns++] = vk_eng_tex_layout(split);
+    sets[ns++] = s_e2.fbf_layout;
+    if (!sets[ns - 2]) return VK_NULL_HANDLE;
+    VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                        .setLayoutCount = ns, .pSetLayouts = sets };
+    if (pvkCreatePipelineLayout(s_vk.device, &plci, NULL, &s_e2.fbf_pl[ss][split]) != VK_SUCCESS)
+        s_e2.fbf_pl[ss][split] = VK_NULL_HANDLE;
+    return s_e2.fbf_pl[ss][split];
+}
+
+/* The input attachment set of the kind-1 framebuffer in cache slot `fbi`:
+ * its colour views, in attachment order. Made once per framebuffer; a set is
+ * never rewritten while a recorded batch may name it -- when the pool runs
+ * out, everything recorded is submitted and waited for before it is reset.
+ * May flush the batch: call before the draw takes its slices. */
+static VkDescriptorSet vk_fbf_set(int fbi, const u32* rt, u32 n)
+{
+    if (fbi < 0 || (u32)fbi >= s_e2.fb_count || !s_e2.fbf_layout) return VK_NULL_HANDLE;
+    if (s_e2.fb[fbi].fset) return s_e2.fb[fbi].fset;
+    if (!s_e2.fbf_pool) {
+        VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, RSX_SPIRV_FBFETCH_MAX * VK_FBF_SETS };
+        VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                           .maxSets = VK_FBF_SETS, .poolSizeCount = 1, .pPoolSizes = &ps };
+        if (pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_e2.fbf_pool) != VK_SUCCESS) {
+            s_e2.fbf_pool = VK_NULL_HANDLE; return VK_NULL_HANDLE;
+        }
+        s_e2.fbf_sets = 0;
+    }
+    if (s_e2.fbf_sets >= VK_FBF_SETS) {
+        if (s_eb_pending) vk_eng_flush();
+        vk_eb_wait_inflight();
+        pvkResetDescriptorPool(s_vk.device, s_e2.fbf_pool, 0);
+        s_e2.fbf_sets = 0;
+        for (u32 i = 0; i < s_e2.fb_count; i++) s_e2.fb[i].fset = VK_NULL_HANDLE;
+        vk_ds_forget();
+    }
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                        .descriptorPool = s_e2.fbf_pool, .descriptorSetCount = 1,
+                                        .pSetLayouts = &s_e2.fbf_layout };
+    if (pvkAllocateDescriptorSets(s_vk.device, &dai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+    s_e2.fbf_sets++;
+    VkDescriptorImageInfo ii[RSX_SPIRV_FBFETCH_MAX];
+    VkWriteDescriptorSet w[RSX_SPIRV_FBFETCH_MAX];
+    if (n > RSX_SPIRV_FBFETCH_MAX) n = RSX_SPIRV_FBFETCH_MAX;
+    for (u32 k = 0; k < n; k++) {
+        /* The very view the framebuffer attaches (vk_eng_framebuffer_k). */
+        ii[k] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, s_eobj[rt[k]].im.view, VK_IMAGE_LAYOUT_GENERAL };
+        w[k] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
+                                       .dstBinding = k, .descriptorCount = 1,
+                                       .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+                                       .pImageInfo = &ii[k] };
+    }
+    pvkUpdateDescriptorSets(s_vk.device, n, w, 0, NULL);
+    s_e2.fb[fbi].fset = set;
+    return set;
+}
+
+/* Which kind of render pass (vk_eng_render_pass_ex) a pipeline is built
+ * against and drawn in. */
+static int vk_fbf_kind(const vk_eng_pipe* P)
+{
+    if (P->fbf_mask) return 1;
+    const int fi = vk_eng_rt_index(P->rt_fmt);
+    return fi >= 0 && P->rt_count <= RSX_BE_MAX_COLOR_TARGETS && s_e2.fbf_class[fi][P->rt_count];
+}
+
+/* VK_FBFETCH=1: from the first fetching pipeline on, every pass with `n`
+ * targets of format `cf` is kind 1, so fetching and ordinary draws into one
+ * framebuffer stay in one pass. The class's ordinary pipeline variants were
+ * built against the kind-0 pass, which is not compatible: they go, and are
+ * built again on their next draw (once, here, at the title's first such
+ * pass). Nothing recorded may still name them. */
+static void vk_fbf_class_switch(VkFormat cf, u32 n)
+{
+    const int fi = vk_eng_rt_index(cf);
+    if (vk_fbf_mode() != 1 || fi < 0 || n > RSX_BE_MAX_COLOR_TARGETS || s_e2.fbf_class[fi][n]) return;
+    if (s_eb_pending) vk_eng_flush();
+    vk_eb_wait_inflight();
+    u32 dropped = 0;
+    for (u32 i = 0; i < VK_ENG_MAX_PIPE; i++) {
+        vk_eng_pipe* Q = &s_epipe[i];
+        if (!Q->used || Q->fbf_mask || Q->rt_fmt != cf || Q->rt_count != n) continue;
+        for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++)
+            if (Q->variant[t]) { pvkDestroyPipeline(s_vk.device, Q->variant[t], NULL); Q->variant[t] = VK_NULL_HANDLE; dropped++; }
+    }
+    s_e2.fbf_class[fi][n] = 1;
+    vk_ds_forget();
+    VK_LOG("framebuffer fetch: %u-target passes of format %d carry input attachments from here on "
+           "(%u pipeline variants to rebuild on their next draw)\n", (unsigned)n, (int)cf, (unsigned)dropped);
 }
 
 /* Which units a pixel program declares as TextureCube. */
@@ -5574,6 +5927,8 @@ static char* vk_eng_trim_outputs(const char* ps_hlsl, u32 rt_count)
     return out;
 }
 
+static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx);
+static void vk_eng_pipeline_release(void* user, u32 pipeline);
 static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hlsl,
                                   const rsx_be_render_state* rs, const rsx_vertex_layout_plan* layout,
                                   u32 vertex_stride, rsx_be_format rt_fmt, u32 rt_count)
@@ -5602,8 +5957,11 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
     memset(P, 0, sizeof *P);
     char* trimmed = vk_eng_trim_outputs(ps_hlsl, rt_count);
     if (trimmed) ps_hlsl = trimmed;
-    if (vk_eng_translate(vs_hlsl, RSX_SHADER_STAGE_VERTEX, &P->vs)) { free(trimmed); return 0; }
-    if (vk_eng_translate(ps_hlsl, RSX_SHADER_STAGE_FRAGMENT, &P->fs)) {
+    u32 fbf_mask = 0;
+    if (vk_eng_translate(vs_hlsl, RSX_SHADER_STAGE_VERTEX, &P->vs, NULL)) { free(trimmed); return 0; }
+    if (vk_eng_translate(ps_hlsl, RSX_SHADER_STAGE_FRAGMENT, &P->fs, &fbf_mask) ||
+        (fbf_mask >> rt_count) != 0) {   /* reads an attachment the pass does not have */
+        if (P->fs) pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
         pvkDestroyShaderModule(s_vk.device, P->vs, NULL); memset(P, 0, sizeof *P); free(trimmed); return 0;
     }
     P->rs = *rs;
@@ -5616,7 +5974,26 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
     P->vs_key = vk_eng_hlsl_key(vs_hlsl, RSX_SHADER_STAGE_VERTEX);
     P->fs_key = vk_eng_hlsl_key(ps_hlsl, RSX_SHADER_STAGE_FRAGMENT);
     free(trimmed);
+    P->fbf_mask = fbf_mask;
     P->used = 1;
+    if (fbf_mask) {
+        /* A fetching pipeline is proven here, not at its first draw: one that
+         * will not build returns 0 and the engine builds the program again
+         * without the fetch and takes its copies, where a failure at draw
+         * time could only drop the draw. Triangle lists are what such passes
+         * draw (quads arrive expanded). */
+        vk_fbf_class_switch(cf, rt_count);
+        if (!vk_fbf_pipe_layout(P->cube_mask != 0) || !vk_eng_variant(P, 3u)) {
+            VK_LOG("engine: framebuffer fetch pipeline fs=%016llx did not build; the engine copies instead\n",
+                   P->fs_key);
+            vk_eng_pipeline_release(user, slot + 1u);
+            return 0;
+        }
+        static u32 said;
+        if (said++ < 8)
+            VK_LOG("framebuffer fetch: pipeline %u reads colour attachments 0x%X of %u (fs=%016llx)\n",
+                   (unsigned)(slot + 1u), (unsigned)fbf_mask, (unsigned)rt_count, P->fs_key);
+    }
     return slot + 1u;
 }
 
@@ -5642,9 +6019,10 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
         VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP };
     if (P->variant[topo_idx]) return P->variant[topo_idx];
-    VkRenderPass rp = vk_eng_render_pass(P->rt_fmt, P->rt_count);
+    VkRenderPass rp = vk_eng_render_pass_ex(P->rt_fmt, P->rt_count, 0u, vk_fbf_kind(P));
     if (!rp || P->nslots > VK_GUEST_ATTRS) return VK_NULL_HANDLE;
-    const VkPipelineLayout layout = vk_eng_pipe_layout(P->cube_mask != 0);
+    const VkPipelineLayout layout = P->fbf_mask ? vk_fbf_pipe_layout(P->cube_mask != 0)
+                                                : vk_eng_pipe_layout(P->cube_mask != 0);
     if (!layout) return VK_NULL_HANDLE;
     const rsx_be_render_state* rs = &P->rs;
 
@@ -5761,6 +6139,9 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
     }
     VkPipelineColorBlendStateCreateInfo cb = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        /* Framebuffer fetch without barriers: this pipeline reads its colour
+         * attachments in rasterization order. */
+        .flags = (P->fbf_mask && s_vk.roaa_ok) ? (VkPipelineColorBlendStateCreateFlags)VK_ROAA_BLEND_FLAG : 0,
         .attachmentCount = P->rt_count, .pAttachments = cba };
     VkDynamicState dyn[6] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
                               VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS,
@@ -5807,6 +6188,13 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
 
 static void vk_eng_bind_pipeline(void* user, u32 pipeline) { (void)user; s_e2.pipeline = pipeline; }
 
+#ifdef RSX_BE_INFAMOUS_ENGINE
+/* rsx_draw_backend.fbfetch: 2 with VK_FBFETCH=1|2 (on unless the engine was
+ * told otherwise -- here a copy costs a render pass as well); 0 without, and
+ * the engine keeps its copies whatever PS3RECOMP_ENG_FBFETCH says. */
+static int vk_eng_fbfetch(void* user) { (void)user; return vk_fbf_mode() ? 2 : 0; }
+#endif
+
 static VkRenderPass s_rect_depth_rp;   /* vk_rect_depth_pass, further down */
 static void vk_vb_shutdown(void);     /* the vertex cache pool, further down */
 static void vk_eng2_shutdown(void* user)
@@ -5818,7 +6206,13 @@ static void vk_eng2_shutdown(void* user)
     for (u32 f = 0; f < VK_ENG_RT_FORMATS; f++)
         for (u32 n = 0; n <= RSX_BE_MAX_COLOR_TARGETS; n++)
             for (u32 cm = 0; cm < 64u; cm++)
-                if (s_e2.rp[f][n][cm]) pvkDestroyRenderPass(s_vk.device, s_e2.rp[f][n][cm], NULL);
+                for (u32 k = 0; k < 2u; k++)
+                    if (s_e2.rp[k][f][n][cm]) pvkDestroyRenderPass(s_vk.device, s_e2.rp[k][f][n][cm], NULL);
+    for (u32 a = 0; a < 2u; a++)
+        for (u32 b = 0; b < 2u; b++)
+            if (s_e2.fbf_pl[a][b]) pvkDestroyPipelineLayout(s_vk.device, s_e2.fbf_pl[a][b], NULL);
+    if (s_e2.fbf_pool)   pvkDestroyDescriptorPool(s_vk.device, s_e2.fbf_pool, NULL);
+    if (s_e2.fbf_layout) pvkDestroyDescriptorSetLayout(s_vk.device, s_e2.fbf_layout, NULL);
     vk_destroy_image(&s_e2.scratch_depth);
     vk_destroy_buffer(&s_e2.indices);
     if (s_e2.split_pipe_layout) pvkDestroyPipelineLayout(s_vk.device, s_e2.split_pipe_layout, NULL);
@@ -5988,14 +6382,19 @@ static void vk_eng_set_depth_bias(void* user, float slope, float units, u32 dept
 }
 #endif
 
-static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, VkImageView dview,
-                                        u32 dkey, u32 w, u32 h)
+/* `kind`: the render pass kind `rp` is (vk_eng_render_pass_ex); a framebuffer
+ * serves passes of its own kind only. *slot, when asked for, is its place in
+ * the cache until the next call here (vk_fbf_set). */
+static VkFramebuffer vk_eng_framebuffer_k(VkRenderPass rp, int kind, const u32* rt, u32 n, VkImageView dview,
+                                          u32 dkey, u32 w, u32 h, int* slot)
 {
-    u32 key[RSX_BE_MAX_COLOR_TARGETS + 1] = { 0 };
+    u32 key[RSX_BE_MAX_COLOR_TARGETS + 2] = { 0 };
     for (u32 i = 0; i < n; i++) key[i] = rt[i];
     key[RSX_BE_MAX_COLOR_TARGETS] = dkey;
+    key[RSX_BE_MAX_COLOR_TARGETS + 1] = kind ? 1u : 0u;
+    if (slot) *slot = -1;
     for (u32 i = 0; i < s_e2.fb_count; i++)
-        if (!memcmp(s_e2.fb[i].key, key, sizeof key)) return s_e2.fb[i].fb;
+        if (!memcmp(s_e2.fb[i].key, key, sizeof key)) { if (slot) *slot = (int)i; return s_e2.fb[i].fb; }
     if (s_e2.fb_count >= VK_ENG_FB_CACHE) {
         if (vk_dq_on()) vk_eng_retire_framebuffers();
         else vk_eng_drop_framebuffers();
@@ -6009,8 +6408,15 @@ static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, V
     VkFramebuffer fb = VK_NULL_HANDLE;
     if (pvkCreateFramebuffer(s_vk.device, &fci, NULL, &fb) != VK_SUCCESS) return VK_NULL_HANDLE;
     memcpy(s_e2.fb[s_e2.fb_count].key, key, sizeof key);
+    s_e2.fb[s_e2.fb_count].fset = VK_NULL_HANDLE;
+    if (slot) *slot = (int)s_e2.fb_count;
     s_e2.fb[s_e2.fb_count++].fb = fb;
     return fb;
+}
+static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, VkImageView dview,
+                                        u32 dkey, u32 w, u32 h)
+{
+    return vk_eng_framebuffer_k(rp, 0, rt, n, dview, dkey, w, h, NULL);
 }
 
 /* Depth when the draw names no zeta: one scratch image, grown as needed and
@@ -6362,6 +6768,13 @@ static VkImageView vk_eng_dummy_2d_view(void)
  * keeps seeing everything before it complete. Between batched draws a full
  * memory barrier keeps render-to-texture ordering without tracking.
  * VK_DRAW_BATCH_MAX (default 512) caps the draws per submission.
+ * Every batch ends in a fence wait on the walker thread (inFAMOUS 2 at the
+ * pier on an Adreno 825: 16 a frame, 12 ms, 12 of them the 512 cap). With
+ * sub-buffers the cap only bounds how many command buffers a batch may use,
+ * so VK_SUB_CMDS=<n> (default 32, up to 1024) gives a batch more of them and
+ * VK_DRAW_BATCH_MAX may then go up to 16384: a frame becomes a few batches,
+ * and the rings (which end a batch when full) are the limit. Nothing is
+ * reused before a wait, as before.
  * -------------------------------------------------------------------------*/
 #define VK_EB_VB_BYTES   (64u << 20)
 #define VK_EB_IB_BYTES   (16u << 20)
@@ -6369,6 +6782,8 @@ static VkImageView vk_eng_dummy_2d_view(void)
 #define VK_EB_SB_BYTES   (64u << 20)   /* texture upload staging */
 #define VK_EB_MAX_SETS   1024u
 #define VK_EB_SUB_CMDS   32u
+#define VK_EB_SUB_CMDS_MAX 1024u
+#define VK_EB_MAX_DRAWS  16384u
 
 static struct {
     int              on;            /* -1 undecided, 0 off, 1 on */
@@ -6380,7 +6795,7 @@ static struct {
     int              have_uvs, have_ups;
     VkDescriptorPool pool;
     u32              sets;
-    VkCommandBuffer  sub_cmds[VK_EB_SUB_CMDS];
+    VkCommandBuffer  sub_cmds[VK_EB_SUB_CMDS_MAX];
     u32              sub_n, sub_idx, sub_draws;
     unsigned long long draws, flushes;
 } s_eb = { .on = -1 };
@@ -6418,11 +6833,23 @@ static struct {
     int              need_reset;
     unsigned long long hits, misses, resets, evicted;
 } s_dc = { .on = -1 };
+/* VK_DC_BLOOM (on unless 0; 0 = the plain scan): the view bits of each live
+ * entry's key, by slot (rsx_vk_dc_bloom.h). 0 for a slot that is free, stale
+ * or evicted. Kept up to date whatever the knob says; only the eviction scan
+ * reads it. */
+static u64 s_dc_bloom[VK_DC_HT_SIZE];
+static u64 vk_dc_bloom_of(const VkImageView* v, u32 n)
+{
+    u64 b = 0;
+    for (u32 i = 0; i < n; i++) b |= vk_dc_view_bits((u64)(uintptr_t)v[i]);
+    return b;
+}
 
 static void vk_dc_clear_ht(void)
 {
     if (!s_dc.ht_count && s_dc.gen != 0) return;
     s_dc.ht_count = 0;
+    memset(s_dc_bloom, 0, sizeof s_dc_bloom);
     if (++s_dc.gen == 0) {
         memset(s_dc.ht, 0, sizeof s_dc.ht);
         s_dc.gen = 1;
@@ -6477,12 +6904,19 @@ static void vk_dc_evict_views(VkImageView* views, unsigned n, int gpu_idle)
     if (!s_dc.ht_count) return;
     if (n > 1u) qsort(views, n, sizeof *views, vk_dc_cmp_view);
     u32 killed = 0;
+    static int bloom = -1;
+    if (bloom < 0) { const char* e = getenv("VK_DC_BLOOM"); bloom = !(e && e[0] == '0'); }
+    /* An entry naming one of these views has that view's bits: skipping the
+     * slots that share none skips only entries the scan would not evict. */
+    const u64 dying = bloom ? vk_dc_bloom_of(views, n) : 0;
     for (u32 i = 0; i < VK_DC_HT_SIZE; i++) {
+        if (bloom && !(s_dc_bloom[i] & dying)) continue;
         vk_dc_entry* e = &s_dc.ht[i];
         if (e->gen != s_dc.gen || !e->hash) continue;
         for (u32 u = 0; u < RSX_MAX_TEXTURES; u++) {
             if (bsearch(&e->key.view[u], views, n, sizeof *views, vk_dc_cmp_view)) {
                 e->hash = 0; killed++;
+                s_dc_bloom[i] = 0;
                 break;
             }
         }
@@ -6624,7 +7058,15 @@ static int vk_eb_on(void)
     if (!e || *e != '1' || !s_g.on) return 0;
     const char* m = getenv("VK_DRAW_BATCH_MAX");
     s_eb.max_draws = m && atoi(m) > 0 ? (u32)atoi(m) : 512u;
-    if (s_eb.max_draws > VK_EB_MAX_SETS) s_eb.max_draws = VK_EB_MAX_SETS;
+    /* Past VK_EB_MAX_SETS only with VK_SUB_CMDS asking for more command
+     * buffers: the pool of that many sets then serves the draws the
+     * descriptor cache misses, and running out of it ends the batch. */
+    const char* sc = getenv("VK_SUB_CMDS");
+    u32 sub_cmds = sc && atoi(sc) > 0 ? (u32)atoi(sc) : VK_EB_SUB_CMDS;
+    if (sub_cmds < 2u) sub_cmds = 2u;
+    if (sub_cmds > VK_EB_SUB_CMDS_MAX) sub_cmds = VK_EB_SUB_CMDS_MAX;
+    const u32 max_cap = sub_cmds > VK_EB_SUB_CMDS ? VK_EB_MAX_DRAWS : VK_EB_MAX_SETS;
+    if (s_eb.max_draws > max_cap) s_eb.max_draws = max_cap;
     VkPhysicalDeviceProperties p;
     pvkGetPhysicalDeviceProperties(s_vk.phys, &p);
     s_eb.ub_align = p.limits.minUniformBufferOffsetAlignment ? p.limits.minUniformBufferOffsetAlignment : 256;
@@ -6670,10 +7112,10 @@ static int vk_eb_on(void)
                 .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
                 .commandPool = s_vk.pool,
                 .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-                .commandBufferCount = VK_EB_SUB_CMDS - 1u,
+                .commandBufferCount = sub_cmds - 1u,
             };
             if (pvkAllocateCommandBuffers(s_vk.device, &cai, &s_eb.sub_cmds[1]) == VK_SUCCESS) {
-                s_eb.sub_n = VK_EB_SUB_CMDS;
+                s_eb.sub_n = sub_cmds;
                 s_eb.sub_idx = 0;
                 s_eb.sub_draws = 0;
                 s_eb.sub_max = sub_max;
@@ -6707,6 +7149,7 @@ static void vk_eb_sub_submit(void)
         if (vk_queue_submit(&si, VK_NULL_HANDLE) != VK_SUCCESS)
             VK_LOG("vkQueueSubmit (sub-batch) failed\n");
     }
+    s_pp_sub_submits++;
     s_vk.cmd = s_eb.sub_cmds[++s_eb.sub_idx];
     s_eb.sub_draws = 0;
     pvkResetCommandBuffer(s_vk.cmd, 0);
@@ -6752,6 +7195,7 @@ static void vk_eb_release(void)
     if (s_dc.hits || s_dc.misses)
         VK_LOG("desc cache: %llu hits, %llu misses, %llu resets, %llu evicted\n", s_dc.hits, s_dc.misses, s_dc.resets, s_dc.evicted);
     memset(&s_dc, 0, sizeof s_dc);
+    memset(s_dc_bloom, 0, sizeof s_dc_bloom);
     s_dc.on = -1;
     memset(&s_eb, 0, sizeof s_eb);
     s_eb.on = -1;
@@ -6977,6 +7421,7 @@ static VkDescriptorSet vk_dc_get(const vk_eng_pipe* P, VkBuffer ubo)
             e->gen = s_dc.gen;
             e->set = set;
             e->key = k;
+            s_dc_bloom[idx] = vk_dc_bloom_of(k.view, RSX_MAX_TEXTURES);
             s_dc.ht_count++;
             s_dc.misses++;
             return set;
@@ -7014,6 +7459,40 @@ static struct { VkDeviceSize off, size; unsigned serial; } s_vbdq[VK_VB_MAXH];
 static u32 s_vbdq_n;
 static VkBuffer s_xvb;               /* draw_vbuf: vk_eng_draw reads this instead */
 static VkDeviceSize s_xvb_off;
+/* Resident index lists (VK_INDEX_CACHE=1, off by default): the backend then
+ * offers draw_vbuf_ib, which is what switches the engine's index cache on
+ * (PS3RECOMP_ENG_ICACHE, as on Metal). A draw whose rebuilt index list is
+ * unchanged since the last frame binds a pool range instead of having the
+ * engine read, de-duplicate and re-emit its indices and this backend copy
+ * them into the batch ring: at inFAMOUS 2's pier that was ~9 ms of the RSX
+ * thread a frame on the tablet (refs 2.4, remap 4.8, plan 2.0). The index
+ * lists live in the vertex pool, which then also carries the index usage. */
+static VkBuffer s_xib;               /* draw_vbuf_ib: the index buffer instead of `indices` */
+static VkDeviceSize s_xib_off;
+/* VK_SUB_PASS_ALIGN=N (default 0 = off): on a tiler every sub-buffer boundary
+ * inside a merged pass costs a store and a load of the whole target (248 of the
+ * 351 passes a frame at the pier, tablet count run). With N > 1 a due sub-buffer
+ * is held back until the pass ends by itself, or N sub-buffer sizes of draws. */
+static u64 s_pp_sub_deferred;
+static u32 vk_sub_pass_align(void)
+{
+    static int n = -1;
+    if (n < 0) { const char* e = getenv("VK_SUB_PASS_ALIGN"); n = e ? atoi(e) : 0; if (n < 0) n = 0; if (n > 64) n = 64; }
+    return (u32)n;
+}
+static int vk_ib_first_on(void)   /* VK_IB_FIRSTINDEX, see vk_eng_draw */
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("VK_IB_FIRSTINDEX"); on = e && e[0] == '1';
+                  if (on) VK_LOG("index buffers: bound once, draws use firstIndex\n"); }
+    return on;
+}
+static int vk_ic_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("VK_INDEX_CACHE"); on = e && e[0] == '1'; }
+    return on;
+}
 
 static void vk_vb_free_range(VkDeviceSize off, VkDeviceSize size)
 {
@@ -7055,7 +7534,8 @@ static u32 vk_eng_vbuf_create(void* user, const void* data, u32 bytes)
         const long mb = e && *e ? atol(e) : 256;
         s_vbp_state = -1;
         if (mb > 0 && vk_create_host_buffer(&s_vbp, (VkDeviceSize)mb << 20,
-                                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) == 0 && s_vbp.coherent) {
+                                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                            (vk_ic_on() ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : 0)) == 0 && s_vbp.coherent) {
             s_vbfree[0].off = 0; s_vbfree[0].size = s_vbp.size; s_vbfree_n = 1;
             s_vbp_state = 1;
             VK_LOG("vertex cache: %ld MB pool\n", mb);
@@ -7150,9 +7630,23 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     const u32 dkey = (zo && dview == zo->im.view) ? s_eng_bound.depth : 0xFFFFFFFFu;
 
     VkPipeline pipe = vk_eng_variant(P, (u32)topology - 1u);
-    VkRenderPass rp = vk_eng_render_pass(P->rt_fmt, n);
-    VkFramebuffer fb = vk_eng_framebuffer(rp, s_eng_bound.rt, n, dview, dkey, fw, fh);
+    /* Framebuffer fetch: the pass kind this pipeline was built against, the
+     * framebuffer of that kind, and for a fetching pipeline the set that
+     * names the framebuffer's colour views as input attachments (taken here:
+     * it can flush the batch, like the clears below). */
+    const int rp_kind = vk_fbf_kind(P);
+    int fb_slot = -1;
+    VkRenderPass rp = vk_eng_render_pass_ex(P->rt_fmt, n, 0u, rp_kind);
+    VkFramebuffer fb = vk_eng_framebuffer_k(rp, rp_kind, s_eng_bound.rt, n, dview, dkey, fw, fh, &fb_slot);
     if (!pipe || !rp || !fb) { s_eng_draw_fail = __LINE__; return; }
+    VkDescriptorSet fset = VK_NULL_HANDLE;
+    if (P->fbf_mask) {
+        fset = vk_fbf_set(fb_slot, s_eng_bound.rt, n);
+        if (!fset) {
+            if (!(s_e2.warned & 512u)) { VK_LOG("engine: no input attachment set for a framebuffer fetch draw; skipped\n"); s_e2.warned |= 512u; }
+            { s_eng_draw_fail = __LINE__; return; }
+        }
+    }
 
     /* Deferred clears, first half, before anything takes slices of the batch
      * (recording a clear can flush it): an attachment of this framebuffer at
@@ -7179,7 +7673,8 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
 
     /* draw_vbuf: the vertices are already in the pool; nothing to stage. */
     const VkDeviceSize vbytes = s_xvb ? 0 : (VkDeviceSize)vertex_count * stride;
-    const VkDeviceSize ibytes = (indices && index_count) ? (VkDeviceSize)index_count * 4u : 0;
+    const VkDeviceSize ibytes = (!s_xib && indices && index_count) ? (VkDeviceSize)index_count * 4u : 0;
+    const int indexed = ibytes || (s_xib && index_count);
     VkBuffer vbuf = s_vk.vertices.buf, ibuf = s_e2.indices.buf;
     VkDeviceSize voff = 0, ioff = 0;
     VkDescriptorSet set = VK_NULL_HANDLE;
@@ -7192,6 +7687,13 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     if (P->cube_mask && !vk_eng_dummy_cube_view()) { s_eng_draw_fail = __LINE__; return; }
     if (P->vol_mask && !vk_eng_dummy_3d_view()) { s_eng_draw_fail = __LINE__; return; }
     if (!vk_eng_dummy_2d_view()) { s_eng_draw_fail = __LINE__; return; }
+    /* VK_SUB_PASS_ALIGN: the sub-buffer was due and something recorded since the
+     * last draw (a barrier, a copy, a clear) has closed the pass: split here,
+     * before this draw takes anything, instead of in the middle of a pass. The
+     * commands and their order are the same; only the buffer boundary moves. */
+    if (batched && s_eb_pending && s_eb.sub_max && s_eb.sub_draws >= s_eb.sub_max &&
+        vk_sub_pass_align() > 1u && !(s_rp.open && s_rp.cb == s_vk.cmd))
+        vk_eb_sub_submit();
     if (batched) {
         /* Keep headroom at the end of s_eb.ub so dynamicOffset + fixed UBO
          * descriptor range never exceeds VK_EB_UB_BYTES. */
@@ -7322,7 +7824,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
                                    vk_opt_layout_on());
         vk_rp_close_on(s_vk.cmd);
         if (!same_fb_chain) vk_cmd_after_everything(s_vk.cmd);
-        VkRenderPass rp_begin = use_rp_clear ? vk_eng_render_pass_ex(P->rt_fmt, n, clear_mask) : rp;
+        VkRenderPass rp_begin = use_rp_clear ? vk_eng_render_pass_ex(P->rt_fmt, n, clear_mask, rp_kind) : rp;
         if (!rp_begin) rp_begin = rp;
         VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                                       .renderPass = rp_begin, .framebuffer = fb,
@@ -7330,6 +7832,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
                                       .clearValueCount = (rp_begin != rp) ? (n + 1u) : 0u,
                                       .pClearValues = (rp_begin != rp) ? clear_vals : NULL };
         pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        if (use_rp_clear) s_pp_rp_clear_begun++;
         const int sm = vk_force_sysmem_mode();
         if (sm == 1 || (sm == 2 && fw > 1280u)) {
             VkMemoryBarrier mb = {
@@ -7380,6 +7883,23 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
          * when the attachment is exactly the render area's size. */
         VkClearRect cr = { .rect = { { 0, 0 }, { fw, fh } }, .baseArrayLayer = 0, .layerCount = 1 };
         pvkCmdClearAttachments(s_vk.cmd, nca, ca, 1, &cr);
+    }
+    if (P->fbf_mask) {
+        s_pp_fbf++;
+        /* The barrier route: what this pass wrote so far (its earlier draws,
+         * the clear just above) made visible to this draw's attachment reads
+         * -- the render pass's BY_REGION self-dependency. The first draw of a
+         * pass reads what was there when it began and needs none; with
+         * rasterization-order access no draw does. */
+        if (!s_vk.roaa_ok && (s_rp.draws > 1u || nca)) {
+            VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                   .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                   .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT };
+            (pvkCmdPipelineBarrier)(s_vk.cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_DEPENDENCY_BY_REGION_BIT,
+                                    1, &mb, 0, NULL, 0, NULL);
+            s_pp_fbf_barriers++;
+        }
     }
     if (s_ds_on < 0) {
         const char* e = getenv("VK_STATE_FILTER");
@@ -7433,7 +7953,11 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
         (pvkCmdSetDepthBias)(s_vk.cmd, s_e2.depth_bias[0], 0.0f, s_e2.depth_bias[1]);
         memcpy(s_ds.bias, s_e2.depth_bias, sizeof s_ds.bias);
     } else s_ds_skipped++;
-    const VkPipelineLayout lay = vk_eng_pipe_layout(P->cube_mask != 0);
+    const VkPipelineLayout lay = P->fbf_mask ? vk_fbf_pipe_layout(P->cube_mask != 0)
+                                             : vk_eng_pipe_layout(P->cube_mask != 0);
+    /* The input attachments' set is known bound only under the layout it was
+     * bound through. */
+    const int lay_changed = !known || s_ds.lay != lay;
     if (s_ss.on == 1) {
         /* Set 0 (the constants, two descriptors) follows the dynamic offsets;
          * set 1 (the textures) only the material. Rebinding set 0 through the
@@ -7455,18 +7979,38 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
         (pvkCmdBindDescriptorSets)(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lay, 0, 1, &set, 2, dyn_offs);
         s_ds.lay = lay; s_ds.set = set; s_ds.dyn[0] = dyn_offs[0]; s_ds.dyn[1] = dyn_offs[1];
     } else s_ds_skipped++;
+    if (lay_changed) s_ds.fset = VK_NULL_HANDLE;
+    if (fset && s_ds.fset != fset) {
+        (pvkCmdBindDescriptorSets)(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lay,
+                                   s_ss.on == 1 ? 2u : 1u, 1, &fset, 0, NULL);
+        s_ds.fset = fset;
+    }
     if (s_xvb) { vbuf = s_xvb; voff = s_xvb_off; }
+    if (s_xib) { ibuf = s_xib; ioff = s_xib_off; }
+    /* VK_IB_FIRSTINDEX=1 (off by default): a batched draw's index list is a
+     * 4-byte-aligned range of a buffer many draws share (the batch's index
+     * ring, or the vertex pool with VK_INDEX_CACHE), so the buffer is bound
+     * once at offset 0 and each draw names its range with firstIndex. The
+     * state filter then drops vkCmdBindIndexBuffer for every draw but the
+     * first of a command buffer (~7900 driver calls a frame at inFAMOUS 2's
+     * pier). The same index words are read; firstIndex is not visible to a
+     * shader (unlike vertexOffset, which is why the vertex buffer keeps its
+     * per-draw bind). */
+    u32 first_index = 0;
+    if (indexed && batched && vk_ib_first_on() && !(ioff & 3u) && (ioff >> 2) <= 0x7FFFFFFFu) {
+        first_index = (u32)(ioff >> 2); ioff = 0;
+    }
     if (!known || !s_ds.have_vb || s_ds.vb != vbuf || s_ds.voff != voff) {
         (pvkCmdBindVertexBuffers)(s_vk.cmd, 0, 1, &vbuf, &voff);
         s_ds.vb = vbuf; s_ds.voff = voff; s_ds.have_vb = 1;
     } else s_ds_skipped++;
     s_ds.cb = s_ds_on ? s_vk.cmd : VK_NULL_HANDLE;
-    if (ibytes) {
+    if (indexed) {
         if (!known || !s_ds.have_ib || s_ds.ib != ibuf || s_ds.ioff != ioff) {
             (pvkCmdBindIndexBuffer)(s_vk.cmd, ibuf, ioff, VK_INDEX_TYPE_UINT32);
             s_ds.ib = ibuf; s_ds.ioff = ioff; s_ds.have_ib = 1;
         } else s_ds_skipped++;
-        pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, 0, 0, 0);
+        pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, first_index, 0, 0);
     } else {
         pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
     }
@@ -7477,8 +8021,18 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     }
     s_g.draws++;
     s_eb.draws++;
+    s_pp_rp_draws++;
     if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();
-    else if (s_eb.sub_max && ++s_eb.sub_draws >= s_eb.sub_max) vk_eb_sub_submit();
+    else if (s_eb.sub_max && ++s_eb.sub_draws >= s_eb.sub_max) {
+        /* VK_SUB_PASS_ALIGN=N: a sub-buffer that is due while a merged pass is
+         * still open waits for the pass to end by itself (see the top of the
+         * batched path), for at most N times the sub-buffer size. */
+        const u32 al = vk_sub_pass_align();
+        if (al > 1u && s_rp.open && s_rp.cb == s_vk.cmd && s_eb.sub_draws < s_eb.sub_max * al)
+            s_pp_sub_deferred++;
+        else
+            vk_eb_sub_submit();
+    }
 }
 
 /* Z24S8 stored and read as A8R8G8B8 becomes R=Z[15:8], G=Z[7:0],
@@ -7492,6 +8046,21 @@ static void vk_eng_draw_vbuf(void* user, rsx_topology topology, u32 vbuf, u32 ve
     s_xvb = s_vbp.buf; s_xvb_off = s_vbh[vbuf].off;
     vk_eng_draw(user, topology, NULL, vertex_count, stride, indices, index_count);
     s_xvb = VK_NULL_HANDLE; s_xvb_off = 0;
+}
+
+/* draw_vbuf with the indices in the pool as well (index_count u32s). */
+static void vk_eng_draw_vbuf_ib(void* user, rsx_topology topology, u32 vbuf, u32 vertex_count,
+                                u32 stride, u32 ibuf, u32 index_count)
+{
+    if (!vbuf || vbuf >= VK_VB_MAXH || !s_vbh[vbuf].used || s_vbp_state != 1) return;
+    if ((VkDeviceSize)vertex_count * stride > s_vbh[vbuf].size) return;
+    if (!ibuf || ibuf >= VK_VB_MAXH || !s_vbh[ibuf].used || !index_count) return;
+    if ((VkDeviceSize)index_count * 4u > s_vbh[ibuf].size) return;
+    s_xvb = s_vbp.buf; s_xvb_off = s_vbh[vbuf].off;
+    s_xib = s_vbp.buf; s_xib_off = s_vbh[ibuf].off;
+    vk_eng_draw(user, topology, NULL, vertex_count, stride, NULL, index_count);
+    s_xvb = VK_NULL_HANDLE; s_xvb_off = 0;
+    s_xib = VK_NULL_HANDLE; s_xib_off = 0;
 }
 
 static const char s_vk_depth_argb[] =
@@ -8451,6 +9020,9 @@ static const rsx_draw_backend s_vk_engine_backend = {
     .depth_as_color       = vk_eng_depth_as_color,
 #endif
     .color_snapshot       = vk_eng_color_snapshot,
+#ifdef RSX_BE_INFAMOUS_ENGINE
+    .fbfetch              = vk_eng_fbfetch,
+#endif
     .pipeline_create      = vk_eng_pipeline_create,
     .pipeline_release     = vk_eng_pipeline_release,
     .bind_targets         = vk_eng_bind_targets,
@@ -8661,7 +9233,41 @@ static int vk_init_all(u32 width, u32 height, const char* title)
                                .enabledExtensionCount = s_vk.windowed ? 1u : 0u,
                                .ppEnabledExtensionNames = s_vk.windowed ? dev_exts : NULL,
                                .pEnabledFeatures = &want };
+    /* Framebuffer fetch (vk_fbf_mode): rasterization-order attachment access
+     * where the device has it, so a draw reads what the draws before it wrote
+     * to its own target with no barrier between them. Asked for with the
+     * extension; a device that then refuses is created again without it and
+     * the barrier route is used. */
+    s_vk.roaa_ok = 0;
+    {
+        const char* roaa_name = !vk_fbf_raster_order_wanted() ? NULL
+            : vk_has_device_extension(s_vk.phys, VK_ROAA_EXT_NAME) ? VK_ROAA_EXT_NAME
+            : vk_has_device_extension(s_vk.phys, VK_ROAA_ARM_NAME) ? VK_ROAA_ARM_NAME : NULL;
+        if (roaa_name) {
+            const char* exts[2]; u32 n_ext = 0;
+            if (s_vk.windowed) exts[n_ext++] = dev_exts[0];
+            exts[n_ext++] = roaa_name;
+            vk_roaa_features roaa = { VK_ROAA_FEATURES_TYPE, NULL, VK_TRUE, VK_FALSE, VK_FALSE };
+            VkDeviceCreateInfo dci2 = dci;
+            dci2.enabledExtensionCount = n_ext; dci2.ppEnabledExtensionNames = exts; dci2.pNext = &roaa;
+            const VkResult r2 = pvkCreateDevice(s_vk.phys, &dci2, NULL, &s_vk.device);
+            if (r2 == VK_SUCCESS) s_vk.roaa_ok = 1;
+            else { s_vk.device = VK_NULL_HANDLE;
+                   VK_LOG("framebuffer fetch: %s refused at device creation (VkResult %d); barriers instead\n",
+                          roaa_name, (int)r2); }
+        }
+    }
+    if (!s_vk.roaa_ok)
     VK_CHECK(pvkCreateDevice(s_vk.phys, &dci, NULL, &s_vk.device), "vkCreateDevice");
+#ifdef RSX_BE_INFAMOUS_ENGINE
+    if (vk_fbf_mode())
+        VK_LOG("framebuffer fetch: on (input attachments, %s; %s)\n",
+               s_vk.roaa_ok ? "raster-order" : "barrier",
+               vk_fbf_mode() == 2 ? "fetching draws in passes of their own, VK_FBFETCH=2"
+                                  : "whole pass classes, VK_FBFETCH=1");
+    else
+        VK_LOG("framebuffer fetch: off (VK_FBFETCH unset or 0); colour feedback copies\n");
+#endif
     if (vk_load_device_functions()) return -1;
     if (s_vk.windowed && vk_load_wsi_device_functions())
         vk_window_drop("the driver has no swapchain functions");
@@ -8749,7 +9355,12 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
      * pipeline from the guest's programs, so without them it has nothing to
      * draw with, and the vtable's fixed-function path stays the default.
      * Either way PS3RECOMP_RSX_ENGINE=dispatch|vtable overrides. */
-    rsx_draw_engine_set_backend(&s_vk_engine_backend);
+    {   /* VK_INDEX_CACHE: the one optional hook that is not in the table. */
+        static rsx_draw_backend be;
+        be = s_vk_engine_backend;
+        if (vk_ic_on()) { be.draw_vbuf_ib = vk_eng_draw_vbuf_ib; VK_LOG("index cache: on\n"); }
+        rsx_draw_engine_set_backend(&be);
+    }
     rsx_draw_engine_set_default(s_g.on ? 1 : 0);
     if (rsx_draw_engine_enabled() && rsx_draw_engine_init(s_vk.width, s_vk.height) == 0)
         s_vk.eng_active = 1;

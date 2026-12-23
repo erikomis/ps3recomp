@@ -768,9 +768,29 @@ static void* audio_mix_thread_func(void* arg)
         unsigned long long el_us = (unsigned long long)(now.tv_sec - t0.tv_sec) * 1000000ull
                                  + (unsigned long long)((now.tv_nsec - t0.tv_nsec) / 1000);
         unsigned long long ahead_us = mixed * CELL_AUDIO_BLOCK_SAMPLES * 1000000ull / 48000ull;
-        if (audio_backend_queued_samples() >= CELL_AUDIO_BLOCK_SAMPLES * 4 ||
-            ahead_us > el_us + 4ull * CELL_AUDIO_BLOCK_SAMPLES * 1000000ull / 48000ull) {
-            usleep(1000);
+        const unsigned long long queued = (unsigned long long)audio_backend_queued_samples();
+        const unsigned long long lead_us = 4ull * CELL_AUDIO_BLOCK_SAMPLES * 1000000ull / 48000ull;
+        if (queued >= CELL_AUDIO_BLOCK_SAMPLES * 4 || ahead_us > el_us + lead_us) {
+            /* PS3_AUDIO_TICK_EXACT=1: sleep until the next block is due -- the
+             * device has played down to 4 blocks AND the wall clock has caught
+             * up -- instead of looking every millisecond: one wake-up per
+             * 5.33 ms block, not five. Never longer than one block, so a
+             * device that drains in bursts is still looked at in time (the
+             * queue holds four). */
+            static int exact = -1;
+            if (exact < 0) { const char* e = getenv("PS3_AUDIO_TICK_EXACT"); exact = (e && atoi(e) > 0) ? 1 : 0; }
+            if (exact) {
+                unsigned long long dev_us = 0, clk_us = 0;
+                if (queued >= CELL_AUDIO_BLOCK_SAMPLES * 4)
+                    dev_us = (queued - CELL_AUDIO_BLOCK_SAMPLES * 4 + 1) * 1000000ull / 48000ull;
+                if (ahead_us > el_us + lead_us) clk_us = ahead_us - el_us - lead_us;
+                unsigned long long us = dev_us > clk_us ? dev_us : clk_us;
+                const unsigned long long block_us = CELL_AUDIO_BLOCK_SAMPLES * 1000000ull / 48000ull;
+                if (us < 250) us = 250;
+                if (us > block_us) us = block_us;
+                usleep((useconds_t)us);
+            } else
+                usleep(1000);
             continue;
         }
         mixed++;

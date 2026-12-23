@@ -169,6 +169,12 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, 
 
 /* Dispatch one register write. */
 void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg);
+/* count words of one incrementing packet from `method`, big-endian at `be`:
+ * the same as count rsx_dispatch_method calls (see rsx_dispatch.c). */
+void rsx_dispatch_methods_be(rsx_dispatch* rsx, u32 method, const u8* be, u32 count);
+/* Since start: packets taken by rsx_dispatch_methods_be, and their words by
+ * kind: transform constants, direct stores, handed to rsx_dispatch_method. */
+void rsx_dispatch_burst_stats(unsigned long long out[4]);
 
 /* ---- decoded state getters -------------------------------------------- */
 

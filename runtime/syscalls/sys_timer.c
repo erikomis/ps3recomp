@@ -141,6 +141,75 @@ static void write_be64(uint32_t addr, uint64_t val)
     *p = val;
 }
 
+/* PS3_USLEEP_STATS=<seconds>: what the guest's timer sleeps really cost.
+ * Every <seconds>, per requested length: calls a second and the mean and the
+ * longest time the call actually took. A title that polls with usleep(10)
+ * gets whatever the host's shortest sleep is (timer slack + wake-up), not
+ * 10 us; this is the number to read before and after PS3_TIMER_SLACK_NS or
+ * PS3_USLEEP_SPIN_US, and the wake-up count behind a warm device. */
+#ifndef _WIN32
+#include <time.h>
+#define USL_BUCKETS 7
+static const uint64_t s_usl_edge[USL_BUCKETS] = { 3, 10, 30, 100, 300, 1000, ~0ull };
+static _Atomic unsigned long long s_usl_n[USL_BUCKETS], s_usl_ns[USL_BUCKETS], s_usl_max[USL_BUCKETS], s_usl_t0;
+static int s_usl_secs = -1;
+
+static uint64_t usl_now_ns(void)
+{
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+static void usl_note(uint64_t usec, uint64_t t0)
+{
+    const uint64_t now = usl_now_ns(), d = now - t0;
+    int b = 0;
+    while (usec > s_usl_edge[b]) b++;
+    atomic_fetch_add(&s_usl_n[b], 1); atomic_fetch_add(&s_usl_ns[b], d);
+    unsigned long long m = atomic_load(&s_usl_max[b]);
+    while (d > m && !atomic_compare_exchange_weak(&s_usl_max[b], &m, d)) {}
+    unsigned long long w0 = atomic_load(&s_usl_t0);
+    if (!w0) { atomic_compare_exchange_strong(&s_usl_t0, &w0, now); return; }
+    if (now - w0 < (uint64_t)s_usl_secs * 1000000000ull) return;
+    if (!atomic_compare_exchange_strong(&s_usl_t0, &w0, now)) return;   /* another thread prints */
+    const double secs = (double)(now - w0) / 1e9;
+    char line[512]; int o = 0;
+    for (b = 0; b < USL_BUCKETS; b++) {
+        const unsigned long long n = atomic_exchange(&s_usl_n[b], 0), ns = atomic_exchange(&s_usl_ns[b], 0),
+                                 mx = atomic_exchange(&s_usl_max[b], 0);
+        if (!n) continue;
+        if (b + 1 < USL_BUCKETS)
+            o += snprintf(line + o, sizeof line - (size_t)o, " <=%lluus: %.0f/s mean %.0f max %.0f us;",
+                          (unsigned long long)s_usl_edge[b], n / secs, ns / 1e3 / n, mx / 1e3);
+        else
+            o += snprintf(line + o, sizeof line - (size_t)o, " longer: %.0f/s;", n / secs);
+        if (o > (int)sizeof line - 80) break;
+    }
+    fprintf(stderr, "[usleep-stats] %.1fs:%s\n", secs, line);
+}
+#endif
+
+/* PS3_TIMER_SLACK_NS=<ns> (Linux, Android): the calling thread's timer slack,
+ * set the first time it sleeps here. The kernel rounds every sleep of a
+ * normal thread up by its slack, 50 us by default, so a guest usleep(10)
+ * returns after 60 us and more; 1 makes it as short as the wake-up allows.
+ * That shortens a title's usleep poll loops and makes them wake MORE often:
+ * a latency-for-wake-ups trade, to be measured with PS3_USLEEP_STATS. */
+#if defined(__linux__)
+#include <sys/prctl.h>
+static void usl_timer_slack(void)
+{
+    static long slack = -2;
+    static __thread int done;
+    if (done) return;
+    done = 1;
+    if (slack == -2) { const char* e = getenv("PS3_TIMER_SLACK_NS"); slack = (e && *e) ? atol(e) : -1; }
+    if (slack >= 0) prctl(PR_SET_TIMERSLACK, (unsigned long)(slack > 0 ? slack : 1), 0, 0, 0);
+}
+#else
+#define usl_timer_slack() ((void)0)
+#endif
+
 /* ---------------------------------------------------------------------------
  * sys_timer_usleep
  *
@@ -345,7 +414,11 @@ int64_t sys_timer_usleep(ppu_context* ctx)
         struct timespec ts;
         ts.tv_sec  = (time_t)(usec / 1000000);
         ts.tv_nsec = (long)((usec % 1000000) * 1000);
+        if (s_usl_secs < 0) { const char* e = getenv("PS3_USLEEP_STATS"); s_usl_secs = (e && atoi(e) > 0) ? atoi(e) : 0; }
+        usl_timer_slack();
+        const uint64_t st0 = s_usl_secs ? usl_now_ns() : 0;
         nanosleep(&ts, NULL);
+        if (st0) usl_note(usec, st0);
     }
 #endif
 

@@ -110,6 +110,15 @@ void rsx_vertex_fetch_plan_init(
     const rsx_vertex_layout_plan* layout,
     rsx_vertex_guest_ptr_fn guest_ptr, void* guest_user);
 
+/* The same, decoding only the attributes `layout` names (the others stay
+ * zero = disabled). For callers that reach plan->attr[] only through
+ * layout.attrs, as _prepare, rsx_vertex_fetch_one and rsx_vertex_fetch_all
+ * do: their results are identical to the full init's. */
+void rsx_vertex_fetch_plan_init_layout(
+    rsx_vertex_fetch_plan* plan, const rsx_dispatch* rsx,
+    const rsx_vertex_layout_plan* layout,
+    rsx_vertex_guest_ptr_fn guest_ptr, void* guest_user);
+
 /* Attempt one bounds-checked contiguous mapping per used attribute.  Any
  * attribute whose complete span is not contiguous safely falls back to the
  * legacy per-element resolver in rsx_vertex_fetch_one. */
@@ -158,6 +167,7 @@ u32 rsx_vertex_remap_index(
  * the unique count, every draw), so this fetches the same vertices without
  * deduplicating, in address order. Occurrence i always satisfies
  * refs[rsx_vertex_remap_index(remap, i)] == the original refs[i]. */
+extern int rsx_vertex_remap_range_fast;   /* 1 (default): exit-free scan; 0: the old scalar one */
 int rsx_vertex_remap_build_range(
     rsx_vertex_remap* remap, rsx_vertex_ref* refs, u32 count,
     u32* out_count);

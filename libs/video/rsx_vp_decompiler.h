@@ -96,6 +96,54 @@ int rsx_vp_decompile_compact_ex(
  * when the text is not in the decompiler's form or does not fit in cap. */
 int rsx_vp_apply_user_clip(char* hlsl, size_t cap, u32 ops);
 
+/* Does the program hand texcoord `tc` (0..8) to the pixel program as
+ * (w * s.x, w * s.y, w) with s = (clip.xy / clip.w) * vp_c[C].xy + vp_c[C].zw,
+ * clip being the position it outputs and w = clip.w? Then tc.xy / tc.z in the
+ * pixel program is s interpolated linearly across the screen: an affine
+ * function of the fragment's window position, the same at every fragment
+ * whatever the geometry. (Perspective-correct interpolation gives
+ * sum(l_i * s_i * w_i / w_i) / sum(l_i * w_i / w_i) = sum(l_i * s_i), l_i the
+ * screen-space barycentrics.) With vp_c[C] = (vx / W, vy / H, tx / W, ty / H)
+ * for viewport scale (vx, vy), translate (tx, ty) and a W x H texture, that
+ * is the centre of the fragment's own texel: what rsx_fp_apply_fbfetch_ex's
+ * RSX_FP_FBFETCH_PROJ form needs. inFAMOUS 1's decal programs end so (vp
+ * B181D7E90DE37B03, D8A4FA72D63A3999, 6BD727113D5AFE6A in RPCS3's names,
+ * C = 467).
+ *
+ * Proved on the text rsx_vp_decompile* writes, and only for the one shape:
+ * the program's LAST six statements, at the top level of main, are
+ *     o[0] = r[A];   r[B].x = 1 / r[A].w;          (either order)
+ *     r[A].xy = r[A].xy * r[B].x;
+ *     r[A].xy = r[A].xy * vp_c[C].xy + vp_c[C].zw;
+ *     o[7 + tc].z = r[A].w;
+ *     o[7 + tc].xy = r[A].w * r[A].xy;
+ * o[0] has no other write, o[7 + tc] no other write, and the epilogue passes
+ * both on whole. Returns 1 and C in *const_index (may be NULL), else 0. */
+int rsx_vp_screen_texcoord(const char* hlsl, u32 tc, u32* const_index);
+
+/* The same question without the third component: does the program hand
+ * texcoord `tc` (0..8) over with tc.xy = w * s, s = (clip.xy / clip.w) *
+ * vp_c[C].xy + vp_c[C].zw, clip the position it outputs and w = clip.w? Then
+ * (tc * 1/w).xy in the pixel program -- what a texcoord read with the
+ * perspective-correction flag decompiles to, 1/w being the fragment's own --
+ * is s interpolated linearly across the screen, as above. inFAMOUS 2's
+ * G-buffer decal programs make their tc3 so (C = 463 or 466), in several
+ * register allocations and statement orders, so this is a data-flow check
+ * rather than one fixed tail. Accepted only when, in main:
+ *   - everything between the declarations and the epilogue is a block of the
+ *     decompiler's form, one value and its writes;
+ *   - o[7 + tc].xy has one write, unconditional: r[P].w * r[B].xy;
+ *   - r[B].xy there is the unconditional write r[E].xy * vp_c[C].xy + vp_c[C].zw;
+ *   - r[E].xy there is the unconditional write r[P].xy * r[D].k;
+ *   - r[D].k there is the unconditional write 1 / r[P].w;
+ *   - o[0] has one write, unconditional and whole: r[P];
+ *   - r[P].w at the three places it is read, and r[P].xy at its one, are the
+ *     values o[0] took (no write to them in between, conditional or not);
+ *   - the epilogue passes o[0] on as the position with w untouched and
+ *     o[7 + tc] as the texcoord.
+ * Returns 1 and C in *const_index (may be NULL), else 0. */
+int rsx_vp_screen_texcoord_w(const char* hlsl, u32 tc, u32* const_index);
+
 /* Mnemonics for the vector / scalar opcode fields ("?" if unknown). */
 const char* rsx_vp_vec_name(u32 op);
 const char* rsx_vp_sca_name(u32 op);

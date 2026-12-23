@@ -112,6 +112,27 @@ void rsx_vertex_layout_plan_init(
     plan->stride = (u32)plan->count * 16u;
 }
 
+static inline void rsx_vertex_fetch_plan_init_attr(
+    rsx_vertex_fetch_plan* plan, const rsx_dispatch* rsx, u32 attr)
+{
+    rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
+    rsx_dsp_get_vertex_attr(rsx, attr, &fetch->desc);
+    fetch->elem_size =
+        rsx_vertex_attrib_size(fetch->desc.type, fetch->desc.size);
+    fetch->stride =
+        fetch->desc.stride ? fetch->desc.stride : fetch->elem_size;
+    rsx_dsp_vertex_default(rsx, attr, fetch->default_value);
+    if (attr == 3 &&
+        fetch->default_value[0] == 0.0f &&
+        fetch->default_value[1] == 0.0f &&
+        fetch->default_value[2] == 0.0f &&
+        fetch->default_value[3] == 1.0f) {
+        fetch->default_value[0] = 1.0f;
+        fetch->default_value[1] = 1.0f;
+        fetch->default_value[2] = 1.0f;
+    }
+}
+
 void rsx_vertex_fetch_plan_init(
     rsx_vertex_fetch_plan* plan, const rsx_dispatch* rsx,
     const rsx_vertex_layout_plan* layout,
@@ -125,23 +146,35 @@ void rsx_vertex_fetch_plan_init(
     plan->divider_mask = rsx_dsp_reg(rsx, 0x1FC0);
     plan->guest_ptr = guest_ptr;
     plan->guest_user = guest_user;
-    for (u32 attr = 0; attr < RSX_DSP_NUM_VERTEX_ATTR; attr++) {
-        rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
-        rsx_dsp_get_vertex_attr(rsx, attr, &fetch->desc);
-        fetch->elem_size =
-            rsx_vertex_attrib_size(fetch->desc.type, fetch->desc.size);
-        fetch->stride =
-            fetch->desc.stride ? fetch->desc.stride : fetch->elem_size;
-        rsx_dsp_vertex_default(rsx, attr, fetch->default_value);
-        if (attr == 3 &&
-            fetch->default_value[0] == 0.0f &&
-            fetch->default_value[1] == 0.0f &&
-            fetch->default_value[2] == 0.0f &&
-            fetch->default_value[3] == 1.0f) {
-            fetch->default_value[0] = 1.0f;
-            fetch->default_value[1] = 1.0f;
-            fetch->default_value[2] = 1.0f;
-        }
+    for (u32 attr = 0; attr < RSX_DSP_NUM_VERTEX_ATTR; attr++)
+        rsx_vertex_fetch_plan_init_attr(plan, rsx, attr);
+}
+
+/* rsx_vertex_fetch_plan_init decoding only the attributes the layout names.
+ * Everything that consumes a plan here (prepare, fetch_one, fetch_all) walks
+ * layout.attrs, so the other descriptors are never read; they stay zero
+ * (= disabled). A shadow or depth-only draw uses one or two attributes of the
+ * sixteen, and decoding all of them was 2.7% of the RSX thread in inFAMOUS.
+ * A caller that reads plan->attr[] outside the layout needs the full init. */
+void rsx_vertex_fetch_plan_init_layout(
+    rsx_vertex_fetch_plan* plan, const rsx_dispatch* rsx,
+    const rsx_vertex_layout_plan* layout,
+    rsx_vertex_guest_ptr_fn guest_ptr, void* guest_user)
+{
+    if (!plan || !rsx || !layout)
+        return;
+    memset(plan, 0, sizeof(*plan));
+    plan->layout = *layout;
+    plan->base_offset = rsx_dsp_vertex_data_base_offset(rsx);
+    plan->divider_mask = rsx_dsp_reg(rsx, 0x1FC0);
+    plan->guest_ptr = guest_ptr;
+    plan->guest_user = guest_user;
+    const u32 n = layout->count <= RSX_DSP_NUM_VERTEX_ATTR
+                ? layout->count : RSX_DSP_NUM_VERTEX_ATTR;
+    for (u32 slot = 0; slot < n; slot++) {
+        const u32 attr = layout->attrs[slot];
+        if (attr < RSX_DSP_NUM_VERTEX_ATTR)
+            rsx_vertex_fetch_plan_init_attr(plan, rsx, attr);
     }
 }
 
@@ -575,6 +608,11 @@ static u64 rsx_vertex_remap_hash(u64 value)
  * index buffer always fits; a span past this goes to the hash table. */
 #define RSX_REMAP_DIRECT_MAX (1u << 20)
 
+/* 1 (default): rsx_vertex_remap_build_range scans without an early exit.
+ * 0: the scalar scan it replaced (A/B; the engine sets it from
+ * PS3RECOMP_ENG_REMAP_FAST). */
+int rsx_vertex_remap_range_fast = 1;
+
 int rsx_vertex_remap_build_range(
     rsx_vertex_remap* remap, rsx_vertex_ref* refs, u32 count,
     u32* out_count)
@@ -583,7 +621,20 @@ int rsx_vertex_remap_build_range(
         return 0;
     const u32 base = refs[0].base_index;
     u32 lo = refs[0].vertex_id, hi = lo;
-    for (u32 i = 1; i < count; i++) {
+    if (rsx_vertex_remap_range_fast) {
+        /* One pass with no exit in it, so it vectorises (the early return on
+         * a second base index kept it scalar: 4.3% of the RSX thread in
+         * inFAMOUS for this function). A mixed base is found at the end
+         * instead; the verdict and everything written are the same. */
+        u32 mixed = 0;
+        for (u32 i = 1; i < count; i++) {
+            const u32 v = refs[i].vertex_id;
+            mixed |= refs[i].base_index ^ base;
+            lo = v < lo ? v : lo;
+            hi = v > hi ? v : hi;
+        }
+        if (mixed) return 0;
+    } else for (u32 i = 1; i < count; i++) {
         const u32 v = refs[i].vertex_id;
         if (refs[i].base_index != base) return 0;
         if (v < lo) lo = v;

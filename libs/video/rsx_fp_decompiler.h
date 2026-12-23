@@ -108,6 +108,51 @@ float rsx_fp_alpha_ref(u32 raw, u32 surface_color_format);
  * *applied. Returns 0, or -1 if the buffer would overflow (text unchanged). */
 int rsx_fp_apply_fbfetch(char* hlsl, u32 hlsl_size, u32 unit_mask,
                          const u8 att[16], const u8 sel[16][4], u32* applied);
+/* The same, with flags. RSX_FP_FBFETCH_PROJ also accepts a Sample at
+ * "((r[K]).xyzw).xy" when r[K].xy is written once, at the top level of main
+ * and before the Sample, as tcN.xy / tcN.z (text:
+ * "(input.tcN * _rsx_inv_w(input.position)).xyzw / (...).zzzz.x"): the screen
+ * coordinate inFAMOUS 1's hand-blended decals read their targets at (fp
+ * ef5df409718ec88b, ac5d99e6374e346b, f775a6cf19e3228f). That is the
+ * fragment's own pixel only if the vertex program makes tcN = (w * s, w) with
+ * s the pixel's own texture coordinate (rsx_vp_screen_texcoord and the
+ * viewport, which the CALLER has to check): the units converted through this
+ * form come back in *proj_units and the texcoords they divide in
+ * *proj_tc_mask (either may be NULL). Without the flag the result is
+ * rsx_fp_apply_fbfetch's. */
+#define RSX_FP_FBFETCH_PROJ 0x1u
+int rsx_fp_apply_fbfetch_ex(char* hlsl, u32 hlsl_size, u32 unit_mask,
+                            const u8 att[16], const u8 sel[16][4], u32 flags,
+                            u32* applied, u32* proj_units, u32* proj_tc_mask);
+/* The same again, saying through which form each converted unit went.
+ *   RSX_FP_FBFETCH_TC         also a Sample at a texcoord used as it is,
+ *                             "((input.tcN).xyzw).xy" (what the environment
+ *                             variable PS3RECOMP_ENG_FBFETCH_TC=1 turns on for
+ *                             every call): nothing in the program shows that
+ *                             it is the fragment's own pixel, so the caller
+ *                             has to; the engine never passes it.
+ *   RSX_FP_FBFETCH_NO_DIRECT  do NOT accept the form rsx_fp_apply_fbfetch
+ *                             has always accepted, (input.tcN *
+ *                             _rsx_inv_w(input.position)).xy. That
+ *                             coordinate is the fragment's own pixel only
+ *                             if the vertex program writes tcN.xy = w * s
+ *                             with s the pixel's own texture coordinate
+ *                             (rsx_vp_screen_texcoord_w and the viewport);
+ *                             a caller that needs the read to equal the
+ *                             copy's passes this flag for a draw where it
+ *                             could not show that (PS3RECOMP_ENG_FBFETCH_STRICT).
+ * info->*_units: the units converted through each form (a unit may be in
+ * more than one); info->*_tcs: the texcoords those reads use. */
+#define RSX_FP_FBFETCH_TC        0x2u
+#define RSX_FP_FBFETCH_NO_DIRECT 0x4u
+typedef struct {
+    u32 proj_units, proj_tcs;      /* tcN.xy / tcN.z through a register (RSX_FP_FBFETCH_PROJ) */
+    u32 direct_units, direct_tcs;  /* (tcN * 1/w).xy */
+    u32 tc_units, tc_tcs;          /* tcN.xy as it is (RSX_FP_FBFETCH_TC) */
+} rsx_fp_fbfetch_info;
+int rsx_fp_apply_fbfetch_ex2(char* hlsl, u32 hlsl_size, u32 unit_mask,
+                             const u8 att[16], const u8 sel[16][4], u32 flags,
+                             u32* applied, rsx_fp_fbfetch_info* info);
 
 int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
                               const u32 dim[][2], u32 cube_mask);

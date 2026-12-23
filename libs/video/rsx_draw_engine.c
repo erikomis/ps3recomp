@@ -199,8 +199,11 @@ static u32 s_surf_clock;
  * on faces (eyelids, nostrils, lips, the face's outline). Reading the
  * attachment itself (Metal [[color(k)]]) needs no copy and is exactly the
  * fragment's own pixel. PS3RECOMP_ENG_FBFETCH (live):
- * unset = on when the targets are scaled (PS3_RES_SCALE or PS3_ASPECT not 1),
- * 1 = always, 0 = never (the copies). */
+ * unset = on when the targets are scaled (PS3_RES_SCALE or PS3_ASPECT not 1)
+ * or the backend asks for it (rsx_draw_backend.fbfetch returning 2: Vulkan
+ * with VK_FBFETCH, where each copy also ends the render pass), 1 = always,
+ * 0 = never (the copies). A backend whose fbfetch returns 0 gets the copies
+ * whatever is set. */
 static volatile int s_fbf_mode = -1;
 static void eng_fbf_set(int id, int v) { (void)id; __atomic_store_n(&s_fbf_mode, v, __ATOMIC_RELAXED); }
 static struct {
@@ -209,7 +212,19 @@ static struct {
     u8  sel[16][4];              /* ... through which channel crossbar */
     u32 slot[16], remap[16], fmt[16];
     u32 applied;                 /* the pipeline read them from the attachment */
+    u32 tw[16], th[16], filt[16];/* ... as a texture of which size, through which TEX_FILTER */
+    u32 proj;                    /* this draw: ENG_FBF_PROJ_OK | ENG_FBF_DIRECT_DENIED */
 } s_fbf;
+enum { ENG_FBF_PROJ_OK = 1u,        /* PS3RECOMP_ENG_FBFETCH_PROJ: may use the tc.xy / tc.z form */
+       ENG_FBF_DIRECT_DENIED = 2u,  /* PS3RECOMP_ENG_FBFETCH_STRICT: the (tc * 1/w).xy form is not shown to be its own pixel */
+     };
+/* PS3RECOMP_ENG_DRAWSTATS: colour feedback, per frame. */
+static struct {
+    u64 copies, copies_fallback, spared;   /* color_snapshot calls; of them after a fetch that was not applied; spared by CSNAP_DEDUPE */
+    u64 fetch_draws, fetch_units;          /* draws that read attachments, and how many units did */
+    u64 denied;                            /* draws the strict check sent back to the copy */
+    u64 cand_draws;                        /* draws with a unit on their own target */
+} ds_fbf;
 
 typedef struct {
     u32 location, offset;
@@ -606,6 +621,23 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
     switch (primitive) {
     case RSX_PRIMITIVE_TRIANGLES: {
         const u32 count = source_refs - source_refs % 3u;
+        /* PS3RECOMP_ENG_TOPO_FAST (on unless 0): a triangle list is the
+         * remap table itself, or 0, 1, 2, ... without one. The loop below
+         * tested the table pointer per index and was never vectorised (the
+         * two u32 arrays may alias as far as the compiler knows): 2.7% of
+         * the RSX thread in inFAMOUS. Same indices either way. */
+        static int fast = -1;
+        if (fast < 0) { const char* e = getenv("PS3RECOMP_ENG_TOPO_FAST"); fast = !(e && e[0] == '0'); }
+        if (fast) {
+            if (occurrence_to_unique) {
+                memmove(indices, occurrence_to_unique, (size_t)count * sizeof(u32));
+            } else {
+                u32* restrict out = indices;
+                for (u32 o = 0; o < count; o++) out[o] = o;
+            }
+            write = count;
+            break;
+        }
         for (u32 o = 0; o < count; o++)
             indices[write++] = eng_topology_vertex(occurrence_to_unique, o);
         break;
@@ -749,6 +781,11 @@ static const void* eng_surface_seed(u32 location, u32 offset, u32 w, u32 h,
 /* The colour target for this (location, offset), created or reallocated when
  * the size or format moved. Returns a slot index, or ENG_INVALID.
  * rsx_live_draw.c's surface_get (2605-2690). */
+/* PS3RECOMP_ENG_TEX_MEMO: counts every change to what a texture unit's
+ * registers can resolve to -- a colour or depth target created or replaced,
+ * a cached texture uploaded, replaced or evicted (see sink_bind_textures). */
+static u32 s_tex_world = 1;
+
 static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
                           rsx_be_format want_fmt)
 {
@@ -805,6 +842,7 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     s->handle = handle;
     s->stamp = ++s_surf_clock;
     if (slot == g.n_surfaces) g.n_surfaces++;
+    s_tex_world++;
     { static u32 logs = 0, cap = 0;
       if (!cap) cap = getenv("PS3RECOMP_ENG_TEXLOG") ? 256u : 16u;   /* TEXLOG: the whole set */
       if (__atomic_fetch_add(&logs, 1, __ATOMIC_RELAXED) < cap)
@@ -915,6 +953,7 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
     z->stamp = ++s_surf_clock;
     z->wb_stamp = 0;
     if (slot == g.n_zdepths) g.n_zdepths++;
+    s_tex_world++;
     return slot;
 }
 
@@ -1156,6 +1195,32 @@ static u64 eng_texture_sparse_hash(u32 location, u32 offset, u32 span, int* read
         for (u32 i = 0; i < span; i++) { h ^= src[i]; h *= 1099511628211ull; }
         *readable = 1;
         return h;
+    }
+    /* PS3RECOMP_ENG_TEXHASH_LANES (on unless 0, read once): four independent
+     * FNV chains instead of one. The single chain is eight dependent
+     * multiplies a block; with four, a block's eight words go two per chain
+     * and the next block's load overlaps them. Still the same 64 bytes of
+     * every 2 KB plus the last 64, so it detects exactly the writes the one
+     * chain did; the value is only compared with another from this run.
+     * (Resistance 1: 1.12 -> 0.77 ms a frame on the tablet.) */
+    static int lanes = -1;
+    if (__builtin_expect(lanes < 0, 0)) { const char* e = getenv("PS3RECOMP_ENG_TEXHASH_LANES"); lanes = !(e && *e == '0'); }
+    if (lanes) {
+        u64 a = h, b = h ^ 0x9E3779B97F4A7C15ull, c = h ^ 0xC2B2AE3D27D4EB4Full, d = h ^ 0x165667B19E3779F9ull;
+        for (u32 i = 0; i + 64 <= span; i += 2048) {
+            u64 w[8]; memcpy(w, src + i, sizeof w);
+            a = (a ^ w[0]) * 1099511628211ull; b = (b ^ w[1]) * 1099511628211ull;
+            c = (c ^ w[2]) * 1099511628211ull; d = (d ^ w[3]) * 1099511628211ull;
+            a = (a ^ w[4]) * 1099511628211ull; b = (b ^ w[5]) * 1099511628211ull;
+            c = (c ^ w[6]) * 1099511628211ull; d = (d ^ w[7]) * 1099511628211ull;
+        }
+        { u64 w[8]; memcpy(w, src + span - 64, sizeof w);
+          a = (a ^ w[0]) * 1099511628211ull; b = (b ^ w[1]) * 1099511628211ull;
+          c = (c ^ w[2]) * 1099511628211ull; d = (d ^ w[3]) * 1099511628211ull;
+          a = (a ^ w[4]) * 1099511628211ull; b = (b ^ w[5]) * 1099511628211ull;
+          c = (c ^ w[6]) * 1099511628211ull; d = (d ^ w[7]) * 1099511628211ull; }
+        *readable = 1;
+        return a ^ (b * 3u) ^ (c * 5u) ^ (d * 7u);
     }
     for (u32 i = 0; i + 64 <= span; i += 2048) {
         u64 w[8]; memcpy(w, src + i, sizeof w);
@@ -1758,12 +1823,16 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
 
 /* Drawstats: the once-a-frame content re-hash of cached textures. */
 static u64 ds_th_ns, ds_th_bytes, ds_th_count, ds_th_changed;
+/* ... and the texture memo (PS3RECOMP_ENG_TEX_MEMO, with sink_bind_textures). */
+static u64 ds_tm_hit, ds_tm_kept, ds_tm_full;
 /* Drawstats and state of the vertex cache (defined with it, below dc_reset). */
 static u64 ds_vc_hit, ds_vc_miss, ds_vc_skip, ds_vc_new, ds_vc_hashed, ds_vc_ns;
 /* ... and of the resident index buffers (PS3RECOMP_ENG_ICACHE, below the vertex cache). */
 static u32 s_ic_used;
 static u64 s_ic_bytes;
 static u64 ds_ic_hit, ds_ic_miss, ds_ic_new, ds_ic_hashed;
+static u64 ds_if_hit, ds_if_miss;   /* PS3RECOMP_ENG_IDX_FAST: draws taken / handed back */
+static u64 s_if_taken, s_if_back;   /* the same since start (tests) */
 static u32 s_vc_used;
 static u64 s_vc_bytes;
 static int eng_ds_enabled(void);
@@ -1825,6 +1894,7 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
                 if (fresh) {
                     g.be->texture_release(g.be->user, e->handle);
                     e->handle = fresh;
+                    s_tex_world++;
                     e->content_hash = hash;
                     e->icon_atlas = (u8)s_upload_atlas;
                     e->icon_gen = s_icon_gen;
@@ -1847,6 +1917,7 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
                 s_upload_into = 0;
             }
             e->icon_gen = s_icon_gen;   /* (failing both ways: given up until the next change) */
+            s_tex_world++;
             { static int on = -1; if (on < 0) on = getenv("PS3RECOMP_ENG_TEXLOG") ? 1 : 0;
               if (on) fprintf(stderr, "[rsx texlog] button atlas h%u -> h%u redrawn%s (loc %u off 0x%08X, glyph set %u, atlas %d)\n",
                               old, fresh, fresh == old ? " in place" : "", location, offset, s_icon_gen, s_upload_atlas); }
@@ -1896,6 +1967,7 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
       if (on) fprintf(stderr, "[rsx texlog] h%u <- loc %u off 0x%08X fmt 0x%02X %ux%u mips %u pitch %u cube %d remap 0x%04X span %u\n",
                       e.handle, location, offset, fmt, w, h, levels, pitch, cube, remap, span); }
     if (e.handle && evicted) g.be->texture_release(g.be->user, evicted);
+    s_tex_world++;
     if (e.handle || !evicted) { g.textures[index] = e; eng_tidx_rebuild(); }
     return e.handle;
 }
@@ -2341,6 +2413,186 @@ static void eng_pidx_sync(void)
 /* The pipeline for this draw, built once per distinct key. A negative result
  * is cached too (handle 0), so a program pair that will not translate is not
  * retried on every draw of every frame. */
+/* PS3RECOMP_ENG_FBFETCH_PROJ (from the inFAMOUS 1 port): framebuffer fetch
+ * for a unit sampled at tcN.xy / tcN.z. inFAMOUS 1 blends its decals by hand
+ * -- out = dst + a * (decal - dst), dst being the target it is drawing into,
+ * sampled at the screen coordinate its vertex program hands over as
+ * (w * s, w). Converted only while all of this holds, checked per draw:
+ *   - the pixel program reads the unit only at r[K].xy = tcN.xy / tcN.z
+ *     (rsx_fp_apply_fbfetch_ex, RSX_FP_FBFETCH_PROJ);
+ *   - the vertex program makes tcN = (w * s, w), s = ndc.xy * c.xy + c.zw
+ *     with c one transform constant (rsx_vp_screen_texcoord);
+ *   - that constant, now, is the viewport over the texture's size:
+ *     c.x * W = scale.x, c.z * W = translate.x, c.y * H = scale.y,
+ *     c.w * H = translate.y (to 1/1024 pixel), W x H the texture and also the
+ *     surface clip -- so s * (W, H) is the fragment's window position, the
+ *     centre of its own texel, at every fragment whatever the geometry;
+ *   - the unit's filter: =1 only NEAREST for both min and mag (the sampled
+ *     texel is then the fragment's own unless interpolation were off by half
+ *     a pixel); =2 also LINEAR (equal to the copy only as far as the GPU's
+ *     filter weights round to zero that close to a texel centre).
+ * A draw that fails any of them keeps the copy (another pipeline variant).
+ * What the attachment read cannot reproduce: two triangles of ONE draw
+ * covering the same pixel -- the second then blends over the first's result
+ * (as the console, which reads the live target, does) where the copy gave
+ * both the pixel from before the draw.
+ * Unset or 0: off. Decided once.
+ *
+ * PS3RECOMP_ENG_FBFETCH_STRICT: the same proof for the form this engine has
+ * always converted, (tcN * 1/w).xy -- inFAMOUS 2's G-buffer decals (fp
+ * d85c140c710de801, 0509ab68a7935a5d, 52a2b7d2dad3d6a5, c547207d69927eec,
+ * 7c16e68a7fe5c487, 253fa4c8bfc0f2ad, 2eb417d871ad7feb: albedo, normals and
+ * material read through tc3). PS3RECOMP_ENG_FBFETCH converts that form on
+ * its text alone, which is what PS3_RES_SCALE wants (there the read of the
+ * attachment is the correction, not an equal of the copy). Where the read
+ * has to EQUAL the copy -- unscaled targets, the fetch taken only to spare
+ * the copy -- a draw is converted only while
+ *   - the vertex program makes tcN.xy = w * s, s = ndc.xy * c.xy + c.zw
+ *     (rsx_vp_screen_texcoord_w; inFAMOUS 2's decal programs, c = 463 or 466),
+ *   - and the constant, the surface clip and the filter are as above;
+ * any other draw keeps its copy. 1: NEAREST only; 2: LINEAR too; 0: never
+ * ask (PS3RECOMP_ENG_FBFETCH alone decides, as before). Unset: 1 when the
+ * backend is one that asks for the fetch to spare copies
+ * (rsx_draw_backend.fbfetch returning 2: Vulkan with VK_FBFETCH) and the
+ * targets are not scaled, else 0. Decided once.
+ *
+ * The plain-texcoord form (RSX_FP_FBFETCH_TC) is never asked for here: nothing
+ * proves it. PS3RECOMP_ENG_FBFETCH_TC=1 is the inFAMOUS 1 port's switch, in
+ * the decompiler: that form on its text alone, nothing checked, off unless set. */
+static int eng_fbf_proj_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char* e = getenv("PS3RECOMP_ENG_FBFETCH_PROJ");
+        mode = e ? atoi(e) : 0;
+        if (mode < 0 || mode > 2) mode = 0;
+    }
+    return mode;
+}
+static int eng_fbf_strict_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char* e = getenv("PS3RECOMP_ENG_FBFETCH_STRICT");
+        if (e && *e) mode = atoi(e);
+        else mode = (g.be && g.be->fbfetch && g.be->fbfetch(g.be->user) == 2 && rsx_fp_wpos_scale() == 1.0f) ? 1 : 0;
+        if (mode < 0 || mode > 2) mode = 0;
+        if (mode)
+            fprintf(stderr, "[rsx engine] framebuffer fetch: strict (%s): a draw reads its target as an attachment only where "
+                            "its vertex program, viewport and filter show that to be the copy's own texel\n",
+                    mode == 2 ? "NEAREST or LINEAR" : "NEAREST only");
+    }
+    return mode;
+}
+/* What the checks on the program texts said, per program pair. */
+enum { ENG_FBF_PAIRS = 64 };
+typedef struct {
+    u8  ok;                      /* 0: no (or not this shape) */
+    u32 units, tcs;              /* units read through the form; the texcoords they use */
+    u16 cidx[10];                /* per texcoord: the transform constant */
+} eng_fbf_form;
+static struct {
+    u64 vp, fp;
+    eng_fbf_form f[2];           /* 0: tc.xy / tc.z (PROJ); 1: (tc * 1/w).xy (STRICT) */
+} s_fbf_pair[ENG_FBF_PAIRS];
+static u32 s_fbf_npair;
+static int eng_fbf_pair_find(u64 vp, u64 fp)
+{
+    for (u32 i = 0; i < s_fbf_npair; i++)
+        if (s_fbf_pair[i].vp == vp && s_fbf_pair[i].fp == fp) return (int)i;
+    return -1;
+}
+/* The per-draw conditions for form `fm` of pair i and the candidates in
+ * s_fbf; `mode` is the form's knob (2 lets LINEAR through). */
+static int eng_fbf_form_draw_ok(int i, int fm, int mode)
+{
+    if (i < 0 || !s_fbf_pair[i].f[fm].ok) return 0;
+    const eng_fbf_form* F = &s_fbf_pair[i].f[fm];
+    const u32 units = F->units & s_fbf.cand;
+    if (!units) return 0;
+    rsx_dsp_viewport v; rsx_dsp_get_viewport(&g.rsx, &v);
+    rsx_dsp_surface sf; rsx_dsp_get_surface(&g.rsx, &sf);
+    const float tol = 1.0f / 1024.0f;
+    for (u32 u = 0; u < 16; u++) {
+        if (!((units >> u) & 1u)) continue;
+        const u32 W = s_fbf.tw[u], H = s_fbf.th[u];
+        if (!W || !H || sf.clip_w != W || sf.clip_h != H || sf.clip_x || sf.clip_y) return 0;
+        rsx_be_sampler_desc sd; eng_decode_sampler(s_fbf.filt[u], 0u, 0u, &sd);
+        if (mode < 2 && (sd.min_linear || sd.mag_linear)) {
+            static u32 said;
+            if (said++ < 6)
+                fprintf(stderr, "[rsx engine] framebuffer fetch (%s): fp %016llx unit %u keeps the copy: its filter is LINEAR (0x%08X)\n",
+                        fm ? "strict" : "tc/tc.z", (unsigned long long)s_fbf_pair[i].fp, u, s_fbf.filt[u]);
+            return 0;
+        }
+        for (u32 tc = 0; tc < 10; tc++) {
+            if (!((F->tcs >> tc) & 1u)) continue;
+            const u32 ci = F->cidx[tc];
+            if (ci >= RSX_DSP_NUM_CONSTANTS) return 0;
+            float c[4]; memcpy(c, g.rsx.constants[ci], sizeof c);
+            const float d0 = c[0] * (float)W - v.scale[0], d1 = c[2] * (float)W - v.translate[0];
+            const float d2 = c[1] * (float)H - v.scale[1], d3 = c[3] * (float)H - v.translate[1];
+            /* written so that a NaN fails */
+            if (!(d0 <= tol && d0 >= -tol && d1 <= tol && d1 >= -tol &&
+                  d2 <= tol && d2 >= -tol && d3 <= tol && d3 >= -tol)) {
+                static u32 said;
+                if (said++ < 6)
+                    fprintf(stderr, "[rsx engine] framebuffer fetch (%s): fp %016llx unit %u keeps the copy: c%u = (%g, %g, %g, %g) "
+                                    "against viewport scale (%g, %g) translate (%g, %g) over %ux%u\n",
+                            fm ? "strict" : "tc/tc.z", (unsigned long long)s_fbf_pair[i].fp, u, ci, c[0], c[1], c[2], c[3],
+                            v.scale[0], v.scale[1], v.translate[0], v.translate[1], W, H);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+/* Does the vertex program text prove form `fm` for texcoord tc? */
+static int eng_fbf_vp_proves(int fm, const char* vs_hlsl, u32 tc, u32* ci)
+{
+    return fm ? rsx_vp_screen_texcoord_w(vs_hlsl, tc, ci) : rsx_vp_screen_texcoord(vs_hlsl, tc, ci);
+}
+/* Read the two program texts (the pixel program's as it was before any
+ * rewrite) and keep the verdict for the pair. Returns its index, or -1. */
+static int eng_fbf_pair_learn(u64 vp, u64 fp, const char* vs_hlsl, const char* ps_hlsl, size_t ps_cap)
+{
+    int i = eng_fbf_pair_find(vp, fp);
+    if (i >= 0) return i;
+    if (s_fbf_npair >= ENG_FBF_PAIRS) return -1;
+    i = (int)s_fbf_npair;
+    memset(&s_fbf_pair[i], 0, sizeof s_fbf_pair[i]);
+    s_fbf_pair[i].vp = vp; s_fbf_pair[i].fp = fp;
+    char* tmp = (char*)malloc(ps_cap);
+    if (!tmp) return -1;
+    memcpy(tmp, ps_hlsl, strlen(ps_hlsl) + 1);
+    u32 applied = 0;
+    rsx_fp_fbfetch_info info;
+    /* every unit as a candidate at attachment 0: only the text is of interest */
+    static const u8 att0[16]; static const u8 sel0[16][4];
+    const int ran = rsx_fp_apply_fbfetch_ex2(tmp, (u32)ps_cap, 0xFFFFu, att0, sel0, RSX_FP_FBFETCH_PROJ,
+                                             &applied, &info) == 0;
+    free(tmp);
+    for (int fm = 0; fm < 2; fm++) {
+        eng_fbf_form* F = &s_fbf_pair[i].f[fm];
+        F->units = ran ? (fm ? info.direct_units : info.proj_units) : 0u;
+        F->tcs   = ran ? (fm ? info.direct_tcs : info.proj_tcs) : 0u;
+        int ok = F->units != 0;
+        for (u32 tc = 0; ok && tc < 10; tc++) {
+            if (!((F->tcs >> tc) & 1u)) continue;
+            u32 ci = 0;
+            if (!eng_fbf_vp_proves(fm, vs_hlsl, tc, &ci)) ok = 0;
+            else F->cidx[tc] = (u16)ci;
+        }
+        F->ok = (u8)ok;
+        if (F->units && (fm ? eng_fbf_strict_mode() : eng_fbf_proj_mode()))
+            fprintf(stderr, "[rsx engine] framebuffer fetch (%s): fp %016llx vp %016llx units 0x%X texcoords 0x%X: %s\n",
+                    fm ? "strict" : "tc/tc.z", (unsigned long long)fp, (unsigned long long)vp, F->units, F->tcs,
+                    ok ? "vertex program proves the screen coordinate" : "vertex program NOT of the proven shape (copy instead)");
+    }
+    s_fbf_npair++;
+    return i;
+}
+
 static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
                             const rsx_be_render_state* rs,
                             rsx_be_format rt_fmt, u32 rt_count, int* out_fixed)
@@ -2441,7 +2693,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         u64 vp_hash, fp_struct;
         u32 fp_ctrl_key, cube_mask, vol_mask, vtex_mask, layout_mask, layout_stride, rt_count;
         u32 shadow_mask, srgb_output, gamma_units, expand_units, ucp, dbz, shade_bf;
-        u32 fbf_cand; u8 fbf_att[16]; u8 fbf_sel[16][4];
+        u32 fbf_cand, fbf_proj; u8 fbf_att[16]; u8 fbf_sel[16][4];
         u8 gamma_masks[RSX_DSP_NUM_TEXTURES];
         u8 expand_masks[RSX_DSP_NUM_TEXTURES];
         rsx_fp_shadow_desc shadow[RSX_DSP_NUM_TEXTURES];
@@ -2474,6 +2726,19 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     }
     const u32 shade_bf = (!fixed && in_fp == ENG_SHADE_BACKFACE_FP)
                        ? (u32)__atomic_load_n(&s_shade_backface, __ATOMIC_RELAXED) : 0u;
+    /* PS3RECOMP_ENG_FBFETCH_PROJ / _STRICT: may this draw read its target
+     * at tc.xy / tc.z, and at (tc * 1/w).xy? Only once the pair's texts were
+     * read (a first pipeline of the pair, built with the copy) and while the
+     * draw's own state agrees. Part of the pipeline's identity. */
+    s_fbf.proj = 0;
+    if (!fixed && s_fbf.cand) {
+        const int pm = eng_fbf_proj_mode(), sm = eng_fbf_strict_mode();
+        if (pm || sm) {
+            const int pi = eng_fbf_pair_find(in_vp, in_fp);
+            if (pm && eng_fbf_form_draw_ok(pi, 0, pm)) s_fbf.proj |= ENG_FBF_PROJ_OK;
+            if (sm && !eng_fbf_form_draw_ok(pi, 1, sm)) s_fbf.proj |= ENG_FBF_DIRECT_DENIED;
+        }
+    }
     u64 key;
     if (kmemo.valid && kmemo.fixed == fixed && kmemo.vp_hash == in_vp && kmemo.fp_struct == in_fp &&
         kmemo.fp_ctrl_key == fp_ctrl_key && kmemo.cube_mask == cube_mask && kmemo.vol_mask == vol_mask &&
@@ -2487,7 +2752,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         kmemo.expand_units == expand_units &&
         (!expand_units || !memcmp(kmemo.expand_masks, expand_masks, sizeof expand_masks)) &&
         (!shadow_mask || !memcmp(kmemo.shadow, shadow, sizeof shadow)) &&
-        kmemo.fbf_cand == s_fbf.cand &&
+        kmemo.fbf_cand == s_fbf.cand && kmemo.fbf_proj == s_fbf.proj &&
         (!s_fbf.cand || (!memcmp(kmemo.fbf_att, s_fbf.att, sizeof s_fbf.att) &&
                          !memcmp(kmemo.fbf_sel, s_fbf.sel, sizeof s_fbf.sel)))) {
         key = kmemo.key;
@@ -2516,6 +2781,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
             key = eng_fnv1a(&s_fbf.cand, sizeof s_fbf.cand, key);
             key = eng_fnv1a(s_fbf.att, sizeof s_fbf.att, key);
             key = eng_fnv1a(s_fbf.sel, sizeof s_fbf.sel, key);
+            if (s_fbf.proj) { const u32 tag = 0x46425030u + s_fbf.proj; key = eng_fnv1a(&tag, sizeof tag, key); }   /* "FBP0" + flags */
         }
         if (dbz) { const u32 tag = 0x5A424400u | dbz; key = eng_fnv1a(&tag, sizeof tag, key); }
         if (shade_bf) { const u32 tag = 0x53424631u; key = eng_fnv1a(&tag, sizeof tag, key); }   /* "SBF1" */
@@ -2536,7 +2802,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     kmemo.gamma_units = gamma_units; kmemo.expand_units = expand_units; kmemo.ucp = ucp; kmemo.dbz = dbz;
     kmemo.shade_bf = shade_bf;
     memcpy(kmemo.expand_masks, expand_masks, sizeof expand_masks); memcpy(kmemo.gamma_masks, gamma_masks, sizeof gamma_masks);
-    kmemo.fbf_cand = s_fbf.cand; memcpy(kmemo.fbf_att, s_fbf.att, sizeof s_fbf.att); memcpy(kmemo.fbf_sel, s_fbf.sel, sizeof s_fbf.sel);
+    kmemo.fbf_cand = s_fbf.cand; kmemo.fbf_proj = s_fbf.proj; memcpy(kmemo.fbf_att, s_fbf.att, sizeof s_fbf.att); memcpy(kmemo.fbf_sel, s_fbf.sel, sizeof s_fbf.sel);
     kmemo.key = key;
 key_done:;
 
@@ -2670,8 +2936,49 @@ key_done:;
     static char fbf_orig[sizeof s_ps_hlsl];
     if (fi > 0 && !fixed && s_fbf.cand) {
         memcpy(fbf_orig, s_ps_hlsl, strlen(s_ps_hlsl) + 1);
-        if (rsx_fp_apply_fbfetch(s_ps_hlsl, sizeof s_ps_hlsl, s_fbf.cand, s_fbf.att, s_fbf.sel, &fbf_applied) < 0)
+        /* PS3RECOMP_ENG_FBFETCH_PROJ / _STRICT: the pair's verdict is made
+         * here, from the first pipeline built for it; a draw allowed a form
+         * (s_fbf.proj) has this very vertex program proved again, on the
+         * text this pipeline is built from. */
+        const int pm = eng_fbf_proj_mode(), sm = eng_fbf_strict_mode();
+        u32 fb_flags = 0u;
+        int pi = -1;
+        if (pm || sm) {
+            if (vi > 0) pi = eng_fbf_pair_learn(in_vp, in_fp, s_vs_hlsl, s_ps_hlsl, sizeof s_ps_hlsl);
+            for (int fm = 0; fm < 2; fm++) {
+                const int allowed = fm ? (sm && !(s_fbf.proj & ENG_FBF_DIRECT_DENIED)) : (pm && (s_fbf.proj & ENG_FBF_PROJ_OK));
+                int ok = allowed && pi >= 0 && s_fbf_pair[pi].f[fm].ok;
+                for (u32 tc = 0; ok && tc < 10; tc++) {
+                    u32 ci = 0;
+                    if (!((s_fbf_pair[pi].f[fm].tcs >> tc) & 1u)) continue;
+                    if (!eng_fbf_vp_proves(fm, s_vs_hlsl, tc, &ci) || ci != s_fbf_pair[pi].f[fm].cidx[tc]) ok = 0;
+                }
+                if (!fm && ok) fb_flags |= RSX_FP_FBFETCH_PROJ;
+                if (fm && sm && !ok) fb_flags |= RSX_FP_FBFETCH_NO_DIRECT;
+            }
+        }
+        rsx_fp_fbfetch_info fbi;
+        if (rsx_fp_apply_fbfetch_ex2(s_ps_hlsl, sizeof s_ps_hlsl, s_fbf.cand, s_fbf.att, s_fbf.sel, fb_flags,
+                                     &fbf_applied, &fbi) < 0)
             fbf_applied = 0;
+        /* Nothing but what the pair's verdict (and so the draw's check) covered. */
+        u32 redo = 0;
+        if (fbi.proj_units && (pi < 0 || (fbi.proj_units & ~s_fbf_pair[pi].f[0].units) || (fbi.proj_tcs & ~s_fbf_pair[pi].f[0].tcs)))
+            redo |= RSX_FP_FBFETCH_PROJ;
+        if (sm && fbi.direct_units && (pi < 0 || (fbi.direct_units & ~s_fbf_pair[pi].f[1].units) || (fbi.direct_tcs & ~s_fbf_pair[pi].f[1].tcs)))
+            redo |= RSX_FP_FBFETCH_NO_DIRECT;
+        if (redo) {
+            memcpy(s_ps_hlsl, fbf_orig, strlen(fbf_orig) + 1);
+            fb_flags = (fb_flags & ~(redo & RSX_FP_FBFETCH_PROJ)) | (redo & RSX_FP_FBFETCH_NO_DIRECT);
+            if (rsx_fp_apply_fbfetch_ex2(s_ps_hlsl, sizeof s_ps_hlsl, s_fbf.cand, s_fbf.att, s_fbf.sel, fb_flags,
+                                         &fbf_applied, &fbi) < 0)
+                fbf_applied = 0;
+        }
+        if (fbf_applied && (fbi.proj_units || fbi.tc_units || (sm && fbi.direct_units))) {
+            static u32 said;
+            if (said++ < 12) fprintf(stderr, "[rsx engine] framebuffer fetch (proven): fp %016llx vp %016llx units: tc/tc.z 0x%X, tc/w 0x%X, plain tc (PS3RECOMP_ENG_FBFETCH_TC, not proven) 0x%X\n",
+                                     (unsigned long long)in_fp, (unsigned long long)in_vp, fbi.proj_units, fbi.direct_units, fbi.tc_units);
+        }
     }
     if (vi > 0 && fi > 0)
         handle = g.be->pipeline_create(g.be->user, s_vs_hlsl, s_ps_hlsl, rs,
@@ -2951,9 +3258,36 @@ static void eng_ds_frame_end(u32 frame_draws)
 {
     static u32 wf;
     if (!eng_ds_enabled()) return;
-    if (frame_draws <= 1000) { memset(&ds, 0, sizeof ds); memset(ds_pk_ns, 0, sizeof ds_pk_ns); ds_pk_scanned = 0; memset(ds_memo_hit, 0, sizeof ds_memo_hit); memset(ds_memo_miss, 0, sizeof ds_memo_miss); ds_th_ns = ds_th_bytes = ds_th_count = ds_th_changed = 0; ds_vc_hit = ds_vc_miss = ds_vc_skip = ds_vc_new = ds_vc_hashed = ds_vc_ns = 0; ds_ic_hit = ds_ic_miss = ds_ic_new = ds_ic_hashed = 0; return; }
+    /* Colour feedback: every world frame, summed over the 30 between lines. */
+    { static u64 acc[7], nf;
+      if (frame_draws > 1000) {
+          acc[0] += ds_fbf.copies; acc[1] += ds_fbf.copies_fallback; acc[2] += ds_fbf.spared; acc[3] += ds_fbf.fetch_draws;
+          acc[4] += ds_fbf.fetch_units; acc[5] += ds_fbf.denied; acc[6] += ds_fbf.cand_draws; nf++;
+          if (nf == 30) {
+              fprintf(stderr, "[drawstats] colour feedback per frame: %.1f copies (%.1f of them after a fetch that was not applied, "
+                              "%.1f more spared), %.1f draws read %.1f units from their own attachments, "
+                              "%.1f draws kept the copy by the strict check; %.1f draws sample their own target\n",
+                      acc[0] / 30.0, acc[1] / 30.0, acc[2] / 30.0, acc[3] / 30.0, acc[4] / 30.0, acc[5] / 30.0, acc[6] / 30.0);
+              memset(acc, 0, sizeof acc); nf = 0;
+          }
+      }
+      memset(&ds_fbf, 0, sizeof ds_fbf); }
+    if (frame_draws <= 1000) { memset(&ds, 0, sizeof ds); memset(ds_pk_ns, 0, sizeof ds_pk_ns); ds_pk_scanned = 0; memset(ds_memo_hit, 0, sizeof ds_memo_hit); memset(ds_memo_miss, 0, sizeof ds_memo_miss); ds_th_ns = ds_th_bytes = ds_th_count = ds_th_changed = 0; ds_vc_hit = ds_vc_miss = ds_vc_skip = ds_vc_new = ds_vc_hashed = ds_vc_ns = 0; ds_ic_hit = ds_ic_miss = ds_ic_new = ds_ic_hashed = 0; ds_if_hit = ds_if_miss = 0; ds_tm_hit = ds_tm_full = ds_tm_kept = 0; return; }
+    /* CPU this thread (the RSX thread) used since the last frame with stats: the one
+     * number here that a loaded machine does not inflate. */
+    static u64 cpu_last, cpu_sum; static u32 cpu_n;
+    {
+        struct timespec ct; u64 c = 0;
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ct) == 0)
+            c = (u64)ct.tv_sec * 1000000000ull + (u64)ct.tv_nsec;
+        if (cpu_last && c > cpu_last) { cpu_sum += c - cpu_last; cpu_n++; }
+        cpu_last = c;
+    }
     if (wf++ % 30 == 0 && ds.draws) {
         const double us = 1e-3;
+        if (cpu_n) fprintf(stderr, "[drawstats] rsx thread cpu: %.2f ms a frame (mean of %u frames)\n",
+                           cpu_sum / 1e6 / cpu_n, cpu_n);
+        cpu_sum = 0; cpu_n = 0;
         fprintf(stderr,
                 "[drawstats] draws=%llu refs=%llu unique=%llu (%.0f%%) attrs/vtx=%.2f"
                 " staged: vtx %.1f MB idx %.1f MB vs-const %.1f MB (ranged %llu); vs-const unchanged %llu/%llu\n",
@@ -2979,6 +3313,8 @@ static void eng_ds_frame_end(u32 frame_draws)
                 ds.draws ? (double)ds_pk_scanned / ds.draws : 0.0, g.n_pipelines,
                 (unsigned long long)ds_memo_hit[0], (unsigned long long)(ds_memo_hit[0] + ds_memo_miss[0]),
                 (unsigned long long)ds_memo_hit[1], (unsigned long long)(ds_memo_hit[1] + ds_memo_miss[1]));
+        fprintf(stderr, "[drawstats] texture memo: %llu hits, %llu full (%llu kept)\n",
+                (unsigned long long)ds_tm_hit, (unsigned long long)ds_tm_full, (unsigned long long)ds_tm_kept);
         fprintf(stderr, "[drawstats] texture re-hash: %llu textures, %.1f MB, %.0f us, %llu changed\n",
                 (unsigned long long)ds_th_count, ds_th_bytes / 1e6, ds_th_ns * us,
                 (unsigned long long)ds_th_changed);
@@ -2988,6 +3324,13 @@ static void eng_ds_frame_end(u32 frame_draws)
         fprintf(stderr, "[drawstats] index cache: %llu hits, %llu misses, %llu new; hashed %.1f MB; %u keys, %.1f MB resident\n",
                 (unsigned long long)ds_ic_hit, (unsigned long long)ds_ic_miss, (unsigned long long)ds_ic_new,
                 ds_ic_hashed / 1e6, s_ic_used, s_ic_bytes / 1e6);
+        { static unsigned long long b0[4]; unsigned long long b[4];
+          rsx_dispatch_burst_stats(b);
+          fprintf(stderr, "[drawstats] fifo burst (totals since the last line): %llu packets, words: %llu constants, %llu direct, %llu dispatched\n",
+                  b[0] - b0[0], b[1] - b0[1], b[2] - b0[2], b[3] - b0[3]);
+          memcpy(b0, b, sizeof b0); }
+        fprintf(stderr, "[drawstats] index one-pass: %llu draws taken, %llu handed to the general path\n",
+                (unsigned long long)ds_if_hit, (unsigned long long)ds_if_miss);
         if (ds.span_draws)
             fprintf(stderr, "[drawstats] index ranges: %llu draws, span %.0f vs unique %.0f vertices"
                     " (%.2fx), refs %.0f; %llu draws (%.0f%%) dense (span <= 1.25 x unique)\n",
@@ -3001,7 +3344,7 @@ static void eng_ds_frame_end(u32 frame_draws)
                                             (unsigned long long)ds.fmt[t][z]);
         fprintf(stderr, "%s\n", line);
     }
-    memset(&ds, 0, sizeof ds); memset(ds_pk_ns, 0, sizeof ds_pk_ns); ds_pk_scanned = 0; memset(ds_memo_hit, 0, sizeof ds_memo_hit); memset(ds_memo_miss, 0, sizeof ds_memo_miss); ds_th_ns = ds_th_bytes = ds_th_count = ds_th_changed = 0; ds_vc_hit = ds_vc_miss = ds_vc_skip = ds_vc_new = ds_vc_hashed = ds_vc_ns = 0; ds_ic_hit = ds_ic_miss = ds_ic_new = ds_ic_hashed = 0;
+    memset(&ds, 0, sizeof ds); memset(ds_pk_ns, 0, sizeof ds_pk_ns); ds_pk_scanned = 0; memset(ds_memo_hit, 0, sizeof ds_memo_hit); memset(ds_memo_miss, 0, sizeof ds_memo_miss); ds_th_ns = ds_th_bytes = ds_th_count = ds_th_changed = 0; ds_vc_hit = ds_vc_miss = ds_vc_skip = ds_vc_new = ds_vc_hashed = ds_vc_ns = 0; ds_ic_hit = ds_ic_miss = ds_ic_new = ds_ic_hashed = 0; ds_if_hit = ds_if_miss = 0; ds_tm_hit = ds_tm_full = ds_tm_kept = 0;
 }
 
 /* Turn this group's batches into a reference list, recording a CUT rather
@@ -3366,9 +3709,244 @@ static void eng_ic_after_draw(eng_ic_entry* e, u64 content, u32 n_draw)
     e->content = content; e->seen = 1; e->seen_frame = g.frames; e->last_frame = g.frames;
 }
 
+/* PS3RECOMP_ENG_PLAN_LAYOUT (on unless 0): the draw's fetch plan decodes
+ * only the attributes its layout names (rsx_vertex_fetch_plan_init_layout);
+ * nothing here reads the others. PS3RECOMP_ENG_REMAP_FAST (on unless 0): the
+ * exit-free scan in rsx_vertex_remap_build_range. 0 = as before, for an A/B.
+ * (Both from the inFAMOUS 1 port, same names.) */
+static void dc_plan_init(const rsx_vertex_layout_plan* layout)
+{
+    static int lay = -1;
+    if (__builtin_expect(lay < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_ENG_PLAN_LAYOUT");
+        lay = !(e && e[0] == '0');
+        const char* r = getenv("PS3RECOMP_ENG_REMAP_FAST");
+        rsx_vertex_remap_range_fast = !(r && r[0] == '0');
+    }
+    if (lay) rsx_vertex_fetch_plan_init_layout(&dc.fetch_plan, &g.rsx, layout, eng_guest_ptr, NULL);
+    else     rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, layout, eng_guest_ptr, NULL);
+}
+
+/* PS3RECOMP_ENG_IDX_FAST (on unless 0; off with PS3RECOMP_ENG_DEDUP): an
+ * index-only draw whose indices cover their range and hold no restart index
+ * -- a mesh's triangle list. The general path decodes the indices into
+ * 8-byte references (dc_decode_indices), reads those back for the range,
+ * writes the remap table and rewrites the references
+ * (rsx_vertex_remap_build_range): four passes over memory twice the size.
+ * Here the guest indices are scanned once for the range and the restart
+ * index, then decoded straight into the remap table, and only the span's
+ * references are written. All of the draw's DRAW_INDEX words are taken
+ * (libgcm splits a run into words of 256; the general path concatenates
+ * them), and a restart index that is enabled but does not occur is no
+ * reason to leave. Same references, same table, same counts (Resistance 1's
+ * dc_fetch_indices_fast; tests/test_idx_fast.c). 0: not this case -- nothing
+ * the general path reads has changed. */
+static int eng_idx_fast_on(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_ENG_IDX_FAST");
+        on = !(e && e[0] == '0') && !getenv("PS3RECOMP_ENG_DEDUP");
+        if (on && e && e[0] == '2') on = 2;
+    }
+    return on;
+}
+/* PS3RECOMP_ENG_IDX_FAST=2: every draw the one-pass path takes is then also
+ * taken the general way and the two results compared (references, remap
+ * table, counts); a draw it hands back must not come out of the general
+ * path as one uncut range (counted apart: a missed draw, not a wrong one).
+ * The draw uses the general path's result. A line every 262144 checks:
+ * "[idxfast] verify: N draws checked, M mismatches; K handed back ...". */
+static struct { u32* map; rsx_vertex_ref* refs; u32 cap_map, cap_refs, n_refs, n_src; int armed, handed; } s_ifv;
+static u64 s_ifv_checked, s_ifv_bad, s_ifv_missed;
+static int eng_ifv_stash(void)
+{
+    const u32 n_src = dc.n_source_refs, n_refs = dc.n_refs;
+    if (n_src > s_ifv.cap_map) {
+        u32* m = (u32*)realloc(s_ifv.map, (size_t)n_src * sizeof(u32));
+        if (!m) return 0;
+        s_ifv.map = m; s_ifv.cap_map = n_src;
+    }
+    if (n_refs > s_ifv.cap_refs) {
+        rsx_vertex_ref* r = (rsx_vertex_ref*)realloc(s_ifv.refs, (size_t)n_refs * sizeof(*r));
+        if (!r) return 0;
+        s_ifv.refs = r; s_ifv.cap_refs = n_refs;
+    }
+    memcpy(s_ifv.map, dc.ref_remap.occurrence_to_unique, (size_t)n_src * sizeof(u32));
+    memcpy(s_ifv.refs, dc.refs, (size_t)n_refs * sizeof(*s_ifv.refs));
+    s_ifv.n_refs = n_refs; s_ifv.n_src = n_src;
+    return 1;
+}
+static void eng_ifv_check(int ranged, u32 cuts_before)
+{
+    if (s_ifv.handed) {
+        /* Not a wrong draw, a missed one: the general path made one uncut
+         * range of a draw the one-pass path gave up on. */
+        if (ranged && dc.n_cuts == cuts_before && dc.n_source_refs > 1u && dc.n_idx <= 64u) s_ifv_missed++;
+        return;
+    }
+    const int ok = ranged && dc.n_cuts == cuts_before && dc.refs_remapped == 1 &&
+             dc.n_refs == s_ifv.n_refs && dc.n_source_refs == s_ifv.n_src &&
+             !memcmp(s_ifv.map, dc.ref_remap.occurrence_to_unique, (size_t)s_ifv.n_src * sizeof(u32)) &&
+             !memcmp(s_ifv.refs, dc.refs, (size_t)s_ifv.n_refs * sizeof(*s_ifv.refs));
+    s_ifv_checked++;
+    if (!ok) {
+        s_ifv_bad++;
+        static int n = 0;
+        if (PS3_LOG_FIRST(n, 16))
+            fprintf(stderr, "[idxfast] verify MISMATCH: one-pass %u refs of %u, general %u of %u, ranged %d, cuts %u\n",
+                    s_ifv.n_refs, s_ifv.n_src, dc.n_refs, dc.n_source_refs, ranged, dc.n_cuts - cuts_before);
+    }
+    if ((s_ifv_checked & 0x3FFFFu) == 0)
+        fprintf(stderr, "[idxfast] verify: %llu draws checked, %llu mismatches; %llu handed back that the general path ranged uncut\n",
+                (unsigned long long)s_ifv_checked, (unsigned long long)s_ifv_bad, (unsigned long long)s_ifv_missed);
+}
+/* lo/hi of a mapped run of big-endian indices; *cut is set when one equals
+ * restart_val (restart is 0 for "none to look for"). */
+static void dc_idx_scan(const u8* run, u32 count, int is_u32, int restart, u32 restart_val,
+                        u32* io_lo, u32* io_hi, u32* io_cut)
+{
+    u32 lo = *io_lo, hi = *io_hi, cut = 0, i = 0;
+#if defined(__aarch64__)
+    if (is_u32) {
+        if (count >= 4u) {
+            const uint32x4_t rv = vdupq_n_u32(restart_val);
+            uint32x4_t vlo = vdupq_n_u32(0xFFFFFFFFu), vhi = vdupq_n_u32(0), vc = vdupq_n_u32(0);
+            for (; i + 4u <= count; i += 4u) {
+                const uint32x4_t x = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(run + (size_t)i * 4u)));
+                vlo = vminq_u32(vlo, x); vhi = vmaxq_u32(vhi, x);
+                vc = vorrq_u32(vc, vceqq_u32(x, rv));
+            }
+            const u32 a = vminvq_u32(vlo), b = vmaxvq_u32(vhi);
+            lo = a < lo ? a : lo; hi = b > hi ? b : hi;
+            cut = vmaxvq_u32(vc) != 0;
+        }
+    } else if (count >= 8u) {
+        const uint16x8_t rv = vdupq_n_u16((u16)restart_val);
+        uint16x8_t vlo = vdupq_n_u16(0xFFFFu), vhi = vdupq_n_u16(0), vc = vdupq_n_u16(0);
+        for (; i + 8u <= count; i += 8u) {
+            const uint16x8_t x = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(run + (size_t)i * 2u)));
+            vlo = vminq_u16(vlo, x); vhi = vmaxq_u16(vhi, x);
+            vc = vorrq_u16(vc, vceqq_u16(x, rv));
+        }
+        const u32 a = vminvq_u16(vlo), b = vmaxvq_u16(vhi);
+        lo = a < lo ? a : lo; hi = b > hi ? b : hi;
+        cut = vmaxvq_u16(vc) != 0;
+    }
+#endif
+    for (; i < count; i++) {
+        u32 v;
+        if (is_u32) { u32 x; memcpy(&x, run + (size_t)i * 4u, 4u); v = __builtin_bswap32(x); }
+        else        { u16 x; memcpy(&x, run + (size_t)i * 2u, 2u); v = __builtin_bswap16(x); }
+        cut |= v == restart_val;
+        lo = v < lo ? v : lo;
+        hi = v > hi ? v : hi;
+    }
+    *io_lo = lo; *io_hi = hi;
+    if (restart) *io_cut |= cut;
+}
+/* map[i] = index i of the run - lo. */
+static void dc_idx_to_map(const u8* run, u32 count, int is_u32, u32 lo, u32* map)
+{
+    u32 i = 0;
+#if defined(__aarch64__)
+    const uint32x4_t vlo = vdupq_n_u32(lo);
+    if (is_u32) {
+        for (; i + 4u <= count; i += 4u)
+            vst1q_u32(map + i, vsubq_u32(vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(run + (size_t)i * 4u))), vlo));
+    } else {
+        for (; i + 8u <= count; i += 8u) {
+            const uint16x8_t x = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(run + (size_t)i * 2u)));
+            vst1q_u32(map + i, vsubq_u32(vmovl_u16(vget_low_u16(x)), vlo));
+            vst1q_u32(map + i + 4u, vsubq_u32(vmovl_high_u16(x), vlo));
+        }
+    }
+#endif
+    for (; i < count; i++) {
+        u32 v;
+        if (is_u32) { u32 x; memcpy(&x, run + (size_t)i * 4u, 4u); v = __builtin_bswap32(x); }
+        else        { u16 x; memcpy(&x, run + (size_t)i * 2u, 2u); v = __builtin_bswap16(x); }
+        map[i] = v - lo;
+    }
+}
+static __attribute__((noinline)) int dc_fetch_indices_fast(void)
+{
+    enum { IDX_FAST_RUNS = 64 };
+    rsx_dsp_index_array ia;
+    rsx_dsp_get_index_array(&g.rsx, &ia);
+    const int is_u32 = ia.is_u32 != 0;
+    /* A 16-bit list cannot hold a restart value above 0xFFFF: the general
+     * path never cuts there either. */
+    const u32 restart_val = rsx_dsp_restart_index(&g.rsx);
+    const int restart = rsx_dsp_restart_index_enabled(&g.rsx, ia.is_u32) &&
+                        (is_u32 || restart_val <= 0xFFFFu);
+    const u32 esz = is_u32 ? 4u : 2u;
+    const u32 ia_loc = ia.location ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
+    if (dc.n_idx > IDX_FAST_RUNS) return 0;
+    const u8* runs[IDX_FAST_RUNS];
+    u64 total = 0;
+    u32 lo = 0xFFFFFFFFu, hi = 0, cut = 0;
+    for (u32 b = 0; b < dc.n_idx; b++) {
+        const u32 first = dc.idx[b].first, count = dc.idx[b].count;
+        runs[b] = NULL;
+        if (!count) continue;
+        const u64 start = (u64)ia.offset + (u64)first * esz;
+        const u64 bytes = (u64)count * esz;
+        if (start > 0xFFFFFFFFull || bytes > 0xFFFFFFFFull || start + bytes > 0x100000000ull) return 0;
+        runs[b] = eng_guest_ptr(NULL, ia_loc, (u32)start, (u32)bytes);
+        if (!runs[b]) return 0;
+        /* restart_val is compared even when restart is off (the scan has no
+         * branch for it); the verdict is dropped there. */
+        dc_idx_scan(runs[b], count, is_u32, restart, is_u32 ? restart_val : (restart_val & 0xFFFFu),
+                    &lo, &hi, &cut);
+        total += count;
+    }
+    if (cut || total < 2u || total > 0xFFFFFFFFull) return 0;
+    const u32 count = (u32)total;
+    const u64 span = (u64)hi - lo + 1u;
+    if (span > count || !dc_reserve_refs(count)) return 0;
+    rsx_vertex_remap* rm = &dc.ref_remap;
+    if (count > rm->occurrence_capacity) {
+        u32* occ = (u32*)realloc(rm->occurrence_to_unique, (size_t)count * sizeof(u32));
+        if (!occ) return 0;
+        rm->occurrence_to_unique = occ;
+        rm->occurrence_capacity = count;
+    }
+    u32* map = rm->occurrence_to_unique;
+    for (u32 b = 0; b < dc.n_idx; b++) {
+        if (!runs[b]) continue;
+        dc_idx_to_map(runs[b], dc.idx[b].count, is_u32, lo, map);
+        map += dc.idx[b].count;
+    }
+    const u32 base_index = rsx_dsp_vertex_data_base_index(&g.rsx);
+    rsx_vertex_ref* const refs = dc.refs;
+    for (u32 i = 0; i < (u32)span; i++) {
+        refs[i].vertex_id = lo + i;
+        refs[i].base_index = base_index;
+    }
+    dc.n_source_refs = count;
+    dc.n_refs = (u32)span;
+    dc.refs_remapped = 1;
+    return 1;
+}
+
+void rsx_draw_engine_idx_fast_stats(unsigned long long* taken, unsigned long long* handed_back)
+{
+    if (taken) *taken = s_if_taken;
+    if (handed_back) *handed_back = s_if_back;
+}
+void rsx_draw_engine_idx_fast_verify_stats(unsigned long long* checked, unsigned long long* mismatches,
+                                           unsigned long long* missed)
+{
+    if (checked) *checked = s_ifv_checked;
+    if (mismatches) *mismatches = s_ifv_bad;
+    if (missed) *missed = s_ifv_missed;
+}
+
 static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
 {
     s_ic_cur = NULL; s_ic_hit = 0; s_ic_ranged = 0;
+    s_ifv.armed = 0;
     /* PS3RECOMP_ENG_ICACHE: an index-only draw whose rebuilt list is resident
      * and whose vertices the vertex cache holds skips the index work. */
     if (dc.n_idx && !dc.n_arr && !dc.inl && dc.fetch_ok && allow_remap && layout->stride &&
@@ -3388,7 +3966,7 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
             for (u32 i = 0; i < e->span; i++) { dc.refs[i].vertex_id = e->lo + i; dc.refs[i].base_index = base_index; }
             dc.n_refs = e->span; dc.n_source_refs = e->n_src; dc.refs_remapped = 1; dc.n_cuts = 0;
             dc.layout = *layout;
-            rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, layout, eng_guest_ptr, NULL);
+            dc_plan_init(layout);
             rsx_vertex_fetch_plan_set_inline(&dc.fetch_plan, &g.rsx, NULL, 0);
             rsx_vertex_fetch_plan_prepare_ex(&dc.fetch_plan, dc.refs, dc.n_refs, 1);
             u64 vc_content = 0;
@@ -3414,7 +3992,23 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
         for (u32 i = 0; i < dc.arr[b].count && dc.fetch_ok; i++)
             if (!dc_push_ref(dc.arr[b].first + i, 0)) dc.fetch_ok = 0;
 
-    if (dc.n_idx && dc.fetch_ok) {
+    /* PS3RECOMP_ENG_IDX_FAST: the draw's indices straight to the remap table
+     * when they form one range with no restart index in it. */
+    int idx_fast = 0;
+    if (dc.n_idx && !dc.n_arr && !dc.n_refs && dc.fetch_ok && allow_remap && eng_idx_fast_on()) {
+        idx_fast = dc_fetch_indices_fast();
+        if (idx_fast) { ds_if_hit++; s_if_taken++; } else { ds_if_miss++; s_if_back++; }
+        if (__builtin_expect(eng_idx_fast_on() == 2, 0)) {
+            s_ifv.handed = !idx_fast;
+            s_ifv.armed = idx_fast ? eng_ifv_stash() : 1;
+            if (idx_fast && s_ifv.armed) {   /* now the general way, from scratch */
+                dc.n_refs = dc.n_source_refs = 0; dc.refs_remapped = 0;
+                idx_fast = 0;
+            }
+        }
+    }
+    const u32 ifv_cuts0 = dc.n_cuts;
+    if (dc.n_idx && dc.fetch_ok && !idx_fast) {
         const u32 base_index = rsx_dsp_vertex_data_base_index(&g.rsx);
         rsx_dsp_index_array ia;
         rsx_dsp_get_index_array(&g.rsx, &ia);
@@ -3462,13 +4056,14 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
     }
     if (!dc.fetch_ok) return;
 
-    dc.n_source_refs = dc.n_refs;
+    if (!idx_fast) dc.n_source_refs = dc.n_refs;
     if (dso) { t1 = eng_ds_now(); ds.ns_refs += t1 - t0; t0 = t1; }
     /* Only a topology this engine rebuilds through an index buffer may share
      * repeated references. A line strip or a point list is drawn in the order
      * it arrived, so collapsing duplicates would reorder it. */
-    int consecutive = 0;   /* refs = one run of vertex ids (the ranged remap) */
-    if (allow_remap && dc.n_refs > 1) {
+    int consecutive = idx_fast;   /* refs = one run of vertex ids (the ranged remap) */
+    if (idx_fast) s_ic_ranged = 1;
+    if (!idx_fast && allow_remap && dc.n_refs > 1) {
         u32 unique = dc.n_refs;
         /* Drawstats: how dense each draw's index range is -- the span from its
          * lowest to highest vertex against the unique vertices it uses. A
@@ -3506,9 +4101,13 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
         }
     }
 
+    if (__builtin_expect(s_ifv.armed, 0)) {
+        s_ifv.armed = 0;
+        eng_ifv_check(consecutive && s_ic_ranged, ifv_cuts0);
+    }
     if (dso) { t1 = eng_ds_now(); ds.ns_remap += t1 - t0; t0 = t1; }
     dc.layout = *layout;
-    rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, layout, eng_guest_ptr, NULL);
+    dc_plan_init(layout);
     rsx_vertex_fetch_plan_set_inline(&dc.fetch_plan, &g.rsx, dc.inl, dc.inl_bytes);
     rsx_vertex_fetch_plan_prepare_ex(&dc.fetch_plan, dc.refs, dc.n_refs, consecutive);
     if (dso) { t1 = eng_ds_now(); ds.ns_plan += t1 - t0; t0 = t1; }
@@ -4103,7 +4702,11 @@ static int eng_fbf_candidate(u32 u, const rsx_dsp_texture* t, const u32* target_
                                           mode = __atomic_load_n(&s_fbf_mode, __ATOMIC_RELAXED); } }
     /* Unset: on when the targets are scaled on either axis (PS3_RES_SCALE,
      * PS3_ASPECT) -- rsx_fp_wpos_scale() is 1 only when both axes are. */
-    if (mode < 0) mode = rsx_fp_wpos_scale() != 1.0f;
+    /* The backend's say (rsx_draw_backend.fbfetch): 0 it cannot, 2 it wants
+     * it whenever nothing was set. */
+    const int cap = g.be->fbfetch ? g.be->fbfetch(g.be->user) : 1;
+    if (!cap) return 0;
+    if (mode < 0) mode = cap == 2 || rsx_fp_wpos_scale() != 1.0f;
     if (!mode || !g.be->surface_view || u >= 16 || t->cubemap || t->dimension != 2) return 0;
     u32 k = 0;
     while (k < n_targets && target_slots[k] != own_slot) k++;
@@ -4112,7 +4715,45 @@ static int eng_fbf_candidate(u32 u, const rsx_dsp_texture* t, const u32* target_
     s_fbf.att[u] = (u8)k;
     rsx_texture_component_remap(t->remap & 0xFFFFu, t->format & 0x9Fu, s_fbf.sel[u]);
     s_fbf.slot[u] = own_slot; s_fbf.remap[u] = t->remap & 0xFFFFu; s_fbf.fmt[u] = t->format;
+    s_fbf.tw[u] = t->width; s_fbf.th[u] = t->height; s_fbf.filt[u] = t->filter;
     return 1;
+}
+
+/* PS3RECOMP_ENG_CSNAP_DEDUPE=1 (from the inFAMOUS 1 port): one copy of a
+ * target per draw. A program that samples its own target through two units
+ * asked the backend for the copy twice, and the second request copied the
+ * whole target again into the same standing image with nothing drawn in
+ * between: the same pixels, at the price of a second full-target copy. The
+ * first copy of the draw is handed to every unit that reads that target
+ * (each still takes its own crossbar view of it). The table is emptied when
+ * the draw's units are bound, before any copy of that draw is taken; nothing
+ * is drawn, cleared or uploaded between there and the draw itself, so the
+ * first copy is still the target's content when the later units ask. Unset
+ * or 0: a copy per unit, as before. */
+static struct { u32 n; u32 slot[4], snap[4]; } s_csd;
+static u64 s_csd_saved;
+static int eng_csnap_dedupe(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3RECOMP_ENG_CSNAP_DEDUPE"); on = e && e[0] == '1'; }
+    return on;
+}
+static u32 eng_color_snapshot_once(u32 slot)
+{
+    const int on = eng_csnap_dedupe();
+    if (on)
+        for (u32 i = 0; i < s_csd.n; i++)
+            if (s_csd.slot[i] == slot) {
+                s_csd_saved++; ds_fbf.spared++;
+                if (!(s_csd_saved & (s_csd_saved - 1u)) && s_csd_saved <= 4096u)
+                    fprintf(stderr, "[rsx engine] colour feedback copies spared (same target, same draw): %llu\n",
+                            (unsigned long long)s_csd_saved);
+                return s_csd.snap[i];
+            }
+    const u32 snap = g.be->color_snapshot(g.be->user, g.surfaces[slot].handle);
+    ds_fbf.copies++;
+    if (on && snap && s_csd.n < 4u) { s_csd.slot[s_csd.n] = slot; s_csd.snap[s_csd.n] = snap; s_csd.n++; }
+    return snap;
 }
 
 /* After eng_pipeline_get: the candidates the program did not let read the
@@ -4120,10 +4761,23 @@ static int eng_fbf_candidate(u32 u, const rsx_dsp_texture* t, const u32* target_
 static void eng_fbf_fallback(u32 textures[RSX_BE_MAX_TEXTURES])
 {
     const u32 left = s_fbf.cand & ~s_fbf.applied;
+    if (s_fbf.cand) {
+        ds_fbf.cand_draws++;
+        if (s_fbf.applied) { ds_fbf.fetch_draws++; ds_fbf.fetch_units += (u64)__builtin_popcount(s_fbf.applied); }
+        if (s_fbf.proj & ENG_FBF_DIRECT_DENIED) ds_fbf.denied++;
+    }
     if (!left) return;
     for (u32 u = 0; u < 16; u++) {
         if (!((left >> u) & 1u)) continue;
-        const u32 snap = g.be->color_snapshot(g.be->user, g.surfaces[s_fbf.slot[u]].handle);
+        ds_fbf.copies_fallback++;
+        const u32 snap = eng_color_snapshot_once(s_fbf.slot[u]);
+        /* PS3RECOMP_ENG_CSNAP_LOG=1: which programs still copy (first 400). */
+        { static int on = -1, n; if (on < 0) on = getenv("PS3RECOMP_ENG_CSNAP_LOG") ? 1 : 0;
+          if (on && n < 400 && g.guest_draws > 1000) { n++;
+              fprintf(stderr, "[csnap] fp %016llx unit %u target 0x%08X %ux%u: not read as an attachment%s\n",
+                      (unsigned long long)eng_current_fp_structural(), u, g.surfaces[s_fbf.slot[u]].offset,
+                      g.surfaces[s_fbf.slot[u]].w, g.surfaces[s_fbf.slot[u]].h,
+                      (s_fbf.proj & ENG_FBF_DIRECT_DENIED) ? " (strict: not shown to be its own pixel)" : ""); } }
         if (!snap) continue;
         const u32 view = g.be->surface_view(g.be->user, snap, s_fbf.remap[u], s_fbf.fmt[u]);
         textures[u] = view ? view : snap;
@@ -4203,13 +4857,19 @@ static u32 eng_depth_bounds_prepare(u32 zslot, const rsx_be_render_state* rs, u3
     return tex_mask | (1u << unit);
 }
 
-static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+/* PS3RECOMP_ENG_TEX_MEMO (see sink_bind_textures below): units the full
+ * binder bound, and how many of them were plain guest-memory textures. */
+static u32 s_tm_bound, s_tm_guest;
+
+static u32 sink_bind_textures_full(const u32* target_slots, u32 n_targets,
                               u32 current_zslot,
                               u32 textures[RSX_BE_MAX_TEXTURES],
                               rsx_be_sampler_desc samplers[RSX_BE_MAX_TEXTURES])
 {
     u32 mask = 0;
     s_fbf.cand = 0; s_fbf.applied = 0;
+    s_csd.n = 0;   /* PS3RECOMP_ENG_CSNAP_DEDUPE: a new draw */
+    s_tm_bound = s_tm_guest = 0;
     const u32 fp_reads = eng_bind_unread() ? 0xFFFFu : eng_fp_tex_mask();
     rsx_dsp_texture units[RSX_DSP_NUM_TEXTURES];
     eng_draw_textures(units);
@@ -4225,6 +4885,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
          * ~45 ms of GPU. */
         if (!t.enabled || !(fp_reads >> u & 1u)) continue;
         mask |= 1u << u;
+        s_tm_bound++;
         eng_decode_sampler(t.filter, t.wrap, t.control0, &samplers[u]);
         samplers[u].border = eng_border_class(t.format, t.border_color);
         /* Wrap modes that read SET_TEXTURE_BORDER_COLOR (4 BORDER, 5 CLAMP,
@@ -4356,7 +5017,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
              * program allows (decided with the pipeline; the copy is taken
              * after eng_pipeline_get otherwise -- eng_fbf_fallback). */
             if (eng_fbf_candidate(u, &t, target_slots, n_targets, (u32)own_slot)) continue;
-            const u32 snap = g.be->color_snapshot(g.be->user, g.surfaces[own_slot].handle);
+            const u32 snap = eng_color_snapshot_once((u32)own_slot);
             /* PS3RECOMP_ENG_CSNAP_LOG=1: which programs copy their own target
              * (first 400 such binds in world frames), with scissor and mask. */
             { static int on = -1, n; if (on < 0) on = getenv("PS3RECOMP_ENG_CSNAP_LOG") ? 1 : 0;
@@ -4434,12 +5095,28 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
         /* CONTROL1's high word is the remap override the two-channel 16-bit
          * formats read (rsx_texture_component_remap); it rides along in the
          * cache key like the crossbar itself. */
+        /* PS3RECOMP_ENG_TEX_MEMO: this unit is a plain guest-memory texture
+         * only if nothing else can ever claim its address without
+         * s_tex_world moving -- no colour target and no depth buffer there
+         * at all (whatever their size, format or stamps), and not one of the
+         * GPU light / SSAO buffers, which start answering once their inputs
+         * exist. */
+        int tm_plain = 1;
+        for (u32 i = 0; i < g.n_zdepths && tm_plain; i++)
+            if (g.zdepths[i].location == t.location && g.zdepths[i].offset == t.offset) tm_plain = 0;
+        for (u32 i = 0; i < g.n_surfaces && tm_plain; i++)
+            if (g.surfaces[i].handle && g.surfaces[i].location == t.location &&
+                g.surfaces[i].offset == t.offset) tm_plain = 0;
+        if (eng_gpu_light_on() && t.location == RSX_LOCATION_MAIN &&
+            (t.offset == s_gl.diff_off || t.offset == s_gl.spec_off)) tm_plain = 0;
         if ((textures[u] = eng_gpu_light_texture(&t)) != 0) continue;
         if ((textures[u] = eng_gpu_ssao_texture(&t)) != 0) continue;
+        if (s_gs.on != 0 && t.location == RSX_LOCATION_LOCAL && t.offset == s_gs.off) tm_plain = 0;
         textures[u] = eng_texture_slot(t.location, t.offset, t.format,
                                        t.width, t.height, t.mipmaps, t.pitch,
                                        (int)t.cubemap, t.remap & 0x1FFFFu,
                                        (t.dimension == 3 && !t.cubemap) ? t.depth : 1u);
+        if (tm_plain && textures[u]) s_tm_guest++;
         /* PS3RECOMP_ENG_RES_LOG=1: guest-memory textures of a screen-buffer
          * size (the display's, half, quarter) -- under PS3_RES_SCALE these
          * stay at the guest's resolution while the targets are scaled. Once
@@ -4472,6 +5149,102 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
           rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx, 2, &t); n++;
           fprintf(stderr, "[rsx texlog2] unit 2 loc %u off 0x%08X fmt 0x%02X %ux%u -> h%u\n",
                   t.location, t.offset, t.format, t.width, t.height, textures[2]); } }
+    return mask;
+}
+
+/* PS3RECOMP_ENG_TEX_MEMO (on unless 0; 2 = verify): a draw whose sampled
+ * units all resolve to plain guest-memory textures gets the same handles and
+ * samplers as an earlier draw of this frame with the same registers on those
+ * units, as long as nothing was created, replaced or evicted in between
+ * (s_tex_world) -- so the result is kept and the whole binder is skipped:
+ * the register decode, the sampler decode, the scans of the depth and colour
+ * targets per unit and the cache probe. At inFAMOUS 2's pier this stage is
+ * the largest of sink_end on the tablet (15 ms of a 90 ms frame, 2.5 of it
+ * the once-a-frame hash, which a memo entry never outlives: entries are per
+ * frame). The Punisher port's "repeated batches without re-sending state",
+ * by comparing the registers instead of watching the methods.
+ *
+ * Not kept: a draw with any unit on a render target, a depth buffer, a
+ * snapshot of its own target, the GPU light/SSAO outputs, or a unit that
+ * failed to bind. Those go through the full binder every time.
+ * The only thing a hit skips besides work is the LRU stamp of its textures
+ * (set by the draw that made the entry, earlier in the same frame).
+ * =2 runs the full binder as well on every hit, compares and reports. */
+#define ENG_TM_N 64u
+typedef struct {
+    u32 frame, world, icon_gen, fp_reads, n_key, mask;
+    u32 key[RSX_BE_MAX_TEXTURES * 9u];
+    u32 textures[RSX_BE_MAX_TEXTURES];
+    rsx_be_sampler_desc samplers[RSX_BE_MAX_TEXTURES];
+} eng_tm_entry;
+static eng_tm_entry s_tm[ENG_TM_N];
+static int s_tm_mode = -1;
+static u64 s_tm_bad, s_tm_checked;
+
+static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                              u32 current_zslot,
+                              u32 textures[RSX_BE_MAX_TEXTURES],
+                              rsx_be_sampler_desc samplers[RSX_BE_MAX_TEXTURES])
+{
+    if (__builtin_expect(s_tm_mode < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_ENG_TEX_MEMO");
+        s_tm_mode = e ? atoi(e) : 1;
+        if (s_tm_mode < 0 || s_tm_mode > 2) s_tm_mode = 1;
+    }
+    if (!s_tm_mode)
+        return sink_bind_textures_full(target_slots, n_targets, current_zslot, textures, samplers);
+
+    /* The key: the nine register words of every unit the program samples
+     * (SET_TEXTURE_OFFSET .. BORDER_COLOR and CONTROL3), which is all the
+     * binder reads of a unit. */
+    const u32 fp_reads = (eng_bind_unread() ? 0xFFFFu : eng_fp_tex_mask()) & 0xFFFFu;
+    u32 key[RSX_BE_MAX_TEXTURES * 9u];
+    u32 nk = 0;
+    u64 h = 0x9E3779B97F4A7C15ull ^ fp_reads;
+    for (u32 m = fp_reads; m; m &= m - 1u) {
+        const u32 u = (u32)__builtin_ctz(m);
+        const u32* r = &g.rsx.regs[(0x1A00u + u * 0x20u) >> 2];
+        memcpy(&key[nk], r, 8u * sizeof(u32));
+        key[nk + 8u] = g.rsx.regs[(0x1840u + u * 4u) >> 2];
+        for (u32 k = 0; k < 9u; k += 1u) h = (h ^ key[nk + k]) * 0x100000001B3ull;
+        nk += 9u;
+    }
+    eng_tm_entry* e = &s_tm[(u32)(h ^ (h >> 29)) & (ENG_TM_N - 1u)];
+    const int hit = e->world == s_tex_world && e->frame == g.frames && e->icon_gen == s_icon_gen &&
+                    e->fp_reads == fp_reads && e->n_key == nk &&
+                    !memcmp(e->key, key, nk * sizeof(u32));
+    if (hit && s_tm_mode == 1) {
+        s_fbf.cand = 0; s_fbf.applied = 0;
+        s_csd.n = 0;   /* PS3RECOMP_ENG_CSNAP_DEDUPE: a new draw (no unit of a kept entry is a copy) */
+        memcpy(textures, e->textures, sizeof e->textures);
+        memcpy(samplers, e->samplers, sizeof e->samplers);
+        ds_tm_hit++;
+        return e->mask;
+    }
+    const u32 mask = sink_bind_textures_full(target_slots, n_targets, current_zslot, textures, samplers);
+    if (hit) {   /* =2: what a hit would have returned against what the binder did */
+        s_tm_checked++;
+        if (mask != e->mask || memcmp(textures, e->textures, sizeof e->textures) ||
+            memcmp(samplers, e->samplers, sizeof e->samplers) || s_fbf.cand || s_fbf.applied) {
+            if (s_tm_bad++ < 16)
+                fprintf(stderr, "[texmemo] MISMATCH frame %u draw %u: mask %04X vs %04X fp %016llx\n",
+                        g.frames, g.guest_draws, mask, e->mask, (unsigned long long)eng_current_fp_structural());
+        }
+        if ((s_tm_checked & 0xFFFFFu) == 0)
+            fprintf(stderr, "[texmemo] verify: %llu hits checked, %llu mismatches\n",
+                    (unsigned long long)s_tm_checked, (unsigned long long)s_tm_bad);
+        ds_tm_hit++;
+    } else ds_tm_full++;
+    /* Kept only when every bound unit was a plain guest texture. (world is
+     * read after the binder: an upload it made is part of this result.) */
+    if (s_tm_bound == s_tm_guest) {
+        e->frame = g.frames; e->world = s_tex_world; e->icon_gen = s_icon_gen;
+        e->fp_reads = fp_reads; e->n_key = nk; e->mask = mask;
+        memcpy(e->key, key, nk * sizeof(u32));
+        memcpy(e->textures, textures, sizeof e->textures);
+        memcpy(e->samplers, samplers, sizeof e->samplers);
+        ds_tm_kept++;
+    } else if (hit) e->world = 0;   /* (cannot happen: a kept entry's units stay plain) */
     return mask;
 }
 
@@ -5714,6 +6487,7 @@ void rsx_draw_engine_shutdown(void)
     const rsx_draw_backend* be = g.be;
     memset(&g, 0, sizeof g);
     g.be = be;
+    s_tex_world++;
     eng_tidx_rebuild();
 }
 
@@ -5728,6 +6502,21 @@ void rsx_draw_engine_method(u32 method, u32 arg)
      * preserve them with the wider mask. */
     u32 m = (method >= 0xE000u) ? (method & 0xFFFCu) : (method & 0x1FFCu);
     rsx_dispatch_method(&g.rsx, m, arg);
+}
+
+void rsx_draw_engine_methods_be(u32 method, const u8* be, u32 count)
+{
+    if (!g.ready || !count) return;
+    /* Only a packet that stays inside the NV4097 range with no subchannel
+     * bits goes as one: there rsx_draw_engine_method's mask changes nothing. */
+    if (method != (method & 0x1FFCu) || (u64)method + (u64)(count - 1u) * 4u > 0x1FFCu) {
+        for (u32 i = 0; i < count; i++) {
+            u32 raw; memcpy(&raw, be + (size_t)i * 4u, 4u);
+            rsx_draw_engine_method(method + i * 4u, __builtin_bswap32(raw));
+        }
+        return;
+    }
+    rsx_dispatch_methods_be(&g.rsx, method, be, count);
 }
 
 void rsx_draw_engine_set_display_buffer(u32 buffer_id, u32 location, u32 offset,

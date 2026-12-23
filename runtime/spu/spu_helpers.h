@@ -536,7 +536,25 @@ static inline u128 spu_rotmhi(u128 a, int i7) { return spu_rotmhi_ref(a, i7); }
 #endif
 static inline u128 spu_shlqbyi_ref(u128 a, int sh) { u128 r=spu_zero(); sh&=0x1F; for(int i=0;i<16;i++){ int s=i+sh; if(s<16) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
 #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
+/* SPU_QBYI_EXT (compile time, -DSPU_QBYI_EXT): a byte shift or rotate of the quadword by a
+ * constant multiple of 4 is a move of whole words, and SPU word i is host _u32[i], so it is
+ * one EXT of the register with zero (shlqbyi) or with itself (rotqbyi) instead of a table
+ * lookup through a built index vector. "rotqbyi rt, ra, 0", the SPU's register move, becomes
+ * nothing. The lifter always passes the count as a literal; any other count, and a count the
+ * compiler cannot see, take the table path as before. After the Heavenly Sword port (58ea2f4)
+ * by way of Resistance 2. tests/test_spu_qbyi_ext.c checks every count against spu_*_ref. */
+#ifdef SPU_QBYI_EXT
+#define SPU__EXTW(v, w, k) ((k) == 0 ? (v) : (k) == 1 ? vextq_u32((v), (w), 1) \
+                          : (k) == 2 ? vextq_u32((v), (w), 2) : vextq_u32((v), (w), 3))
+#endif
 static inline u128 spu_shlqbyi(u128 a, int sh) {
+#ifdef SPU_QBYI_EXT
+    if (__builtin_constant_p(sh) && (sh & 3) == 0) {
+        const int k = (sh & 0x1F) >> 2;
+        if (k >= 4) return spu_zero();
+        u128 r; vst1q_u32(r._u32, SPU__EXTW(vld1q_u32(a._u32), vdupq_n_u32(0), k)); return r;
+    }
+#endif
     return spu__perm(a, vaddq_u8(spu__iota(), vdupq_n_u8((uint8_t)(sh & 0x1F))));
 }
 #else
@@ -545,6 +563,14 @@ static inline u128 spu_shlqbyi(u128 a, int sh) { return spu_shlqbyi_ref(a, sh); 
 static inline u128 spu_rotqbyi_ref(u128 a, int sh) { u128 r; sh&=0x0F; for(int i=0;i<16;i++) r._u8[SPU_W(i)]=a._u8[SPU_W((i+sh)&0x0F)]; return r; }
 #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
 static inline u128 spu_rotqbyi(u128 a, int sh) {
+#ifdef SPU_QBYI_EXT
+    if (__builtin_constant_p(sh) && (sh & 3) == 0) {
+        const int k = (sh & 0x0F) >> 2;
+        if (k == 0) return a;
+        const uint32x4_t v = vld1q_u32(a._u32);
+        u128 r; vst1q_u32(r._u32, SPU__EXTW(v, v, k)); return r;
+    }
+#endif
     return spu__perm(a, vandq_u8(vaddq_u8(spu__iota(), vdupq_n_u8((uint8_t)sh)), vdupq_n_u8(15)));
 }
 #else
@@ -1016,6 +1042,21 @@ SPU__NV_INLINE u128 spu__ln_fa(u128 a, u128 b, uint32_t negb) {
  * such sentinels in its bounds) but Inf/NaN to NEON, and a NaN fails every compare after it:
  * all-approx made inFAMOUS 2's Cole vanish. Clamp it to +-FLT_MAX on the way in, so no
  * operation here can make an Inf (clamped on the way out) or a NaN. */
+/* Both filters in fewer and shallower NEON operations: five operations three deep and four
+ * three deep, where they compiled to eight operations six deep (the clamp as
+ * and/cmeq/and/orr/bit, then the flush as and/cmeq/bic) and five operations five deep. They run
+ * on every operand and on the result of every lifted float op, so a multiply was 22 NEON
+ * operations for one FMUL; the lifted float code is a chain of them. Same value for every
+ * 32-bit pattern (tests/test_spu_approx_inout.c, all 2^32 words):
+ *   in:  the clamp is two integer minima: signed min(x, 0x7F7FFFFF) brings a positive
+ *        exponent-255 word down and leaves negative words alone, then unsigned
+ *        min(.., 0xFF7FFFFF) brings a negative exponent-255 word down and leaves positive
+ *        words alone. The flush tests x itself, beside the clamp instead of after it (a word
+ *        with exponent 0 is not touched by the clamp);
+ *   out: r is never a NaN (the operands are finite), so |r| >= FLT_MIN (FACGE, on r, beside the
+ *        clamp) is "neither zero nor denormal": the lanes the flush keeps.
+ * -DSPU_APPROX_INOUT_OLD = the forms of before. */
+#if defined(SPU_APPROX_INOUT_OLD)
 SPU__NV_INLINE uint32x4_t spu__ax_in(u128 a) {
     const uint32x4_t x = vld1q_u32(a._u32), e = vdupq_n_u32(0x7F800000u);
     const uint32x4_t big = vceqq_u32(vandq_u32(x, e), e);
@@ -1026,6 +1067,19 @@ SPU__NV_INLINE u128 spu__ax_out(float32x4_t r) {
     const float32x4_t m = vdupq_n_f32(0x1.fffffep127f);
     return spu__nv_u128(spu__ln_flush(vreinterpretq_u32_f32(vmaxq_f32(vminq_f32(r, m), vnegq_f32(m)))));
 }
+#else
+SPU__NV_INLINE uint32x4_t spu__ax_in(u128 a) {
+    const uint32x4_t x = vld1q_u32(a._u32);
+    const uint32x4_t c = vminq_u32(vreinterpretq_u32_s32(vminq_s32(vreinterpretq_s32_u32(x), vdupq_n_s32(0x7F7FFFFF))),
+                                   vdupq_n_u32(0xFF7FFFFFu));
+    return vandq_u32(c, vtstq_u32(x, vdupq_n_u32(0x7F800000u)));
+}
+SPU__NV_INLINE u128 spu__ax_out(float32x4_t r) {
+    const float32x4_t m = vdupq_n_f32(0x1.fffffep127f);
+    const float32x4_t c = vmaxq_f32(vminq_f32(r, m), vnegq_f32(m));
+    return spu__nv_u128(vandq_u32(vreinterpretq_u32_f32(c), vcageq_f32(r, vdupq_n_f32(0x1p-126f))));
+}
+#endif
 #define SPU__AX_F(x) vreinterpretq_f32_u32(x)
 SPU__NV_INLINE u128 spu_fa_lean(u128 a, u128 b) { return spu__ax_out(vaddq_f32(SPU__AX_F(spu__ax_in(a)), SPU__AX_F(spu__ax_in(b)))); }
 SPU__NV_INLINE u128 spu_fs_lean(u128 a, u128 b) { return spu__ax_out(vsubq_f32(SPU__AX_F(spu__ax_in(a)), SPU__AX_F(spu__ax_in(b)))); }
@@ -1074,9 +1128,12 @@ SPU__NV_INLINE u128 spu_fma_lean(u128 a, u128 b, u128 c)  { return spu__ln_fma(a
 SPU__NV_INLINE u128 spu_fms_lean(u128 a, u128 b, u128 c)  { return spu__ln_fma(a, b, c, 0, 0x80000000u); }
 SPU__NV_INLINE u128 spu_fnms_lean(u128 a, u128 b, u128 c) { return spu__ln_fma(a, b, c, 0x80000000u, 0); }
 #endif
+/* The compare key of a word: flush(x) ^ (sign ? 0x7FFFFFFF : 0). Formed from x with the flush
+ * applied last (a flushed lane's key is 0 either way), so the sign fold runs beside the
+ * exponent test instead of after it: four operations deep, was six. Same bits. */
 SPU__NV_INLINE int32x4_t spu__ln_key(uint32x4_t x) {
-    const uint32x4_t f = spu__ln_flush(x);
-    return vreinterpretq_s32_u32(veorq_u32(f, vshrq_n_u32(vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(f), 31)), 1)));
+    const uint32x4_t k = veorq_u32(x, vshrq_n_u32(vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(x), 31)), 1));
+    return vreinterpretq_s32_u32(vandq_u32(k, vtstq_u32(x, vdupq_n_u32(0x7F800000u))));
 }
 SPU__NV_INLINE uint32x4_t spu__ln_mag(uint32x4_t x) { return vandq_u32(spu__ln_flush(x), vdupq_n_u32(0x7FFFFFFFu)); }
 SPU__NV_INLINE u128 spu_fcgt_lean(u128 a, u128 b)  { return spu__nv_u128(vcgtq_s32(spu__ln_key(vld1q_u32(a._u32)), spu__ln_key(vld1q_u32(b._u32)))); }

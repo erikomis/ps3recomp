@@ -522,7 +522,32 @@ typedef void*  CONDITION_VARIABLE;
 typedef CONDITION_VARIABLE* PCONDITION_VARIABLE;
 #define CONDITION_VARIABLE_INIT NULL
 
+/* `waiters` counts the threads inside pthread_cond_*wait on `c`. It changes
+ * only under `m` (a wait releases `m` atomically, so "waiters > 0 under m"
+ * is exactly "somebody is, or is about to be, blocked on c"), and the wake
+ * functions below read it under `m`. With PS3_CV_SKIP_IDLE_SIGNAL defined a
+ * wake with no waiter bumps the generation and skips pthread_cond_signal/
+ * broadcast: on Android bionic issues a futex syscall for each of those even
+ * when nobody waits. Nothing is lost: a thread that has sampled the
+ * generation but not yet reached its wait re-tests `gen` under `m` before it
+ * sleeps. The count is kept in every build, so translation units built with
+ * and without the define can share a condition variable.
+ * Code that waits on `c` directly (spu_llar_park.h, spu_ch_park) must use
+ * PS3_CV_WAIT_ENTER/LEAVE around the wait, under `m`. */
+#ifndef PS3_CV_NO_WAITERS
+typedef struct { pthread_mutex_t m; pthread_cond_t c; unsigned gen; unsigned waiters; } ps3_condvar;
+#define PS3_CV_HAS_WAITERS 1
+#define PS3_CV_WAIT_ENTER(cv) ((void)(cv)->waiters++)
+#define PS3_CV_WAIT_LEAVE(cv) ((void)(cv)->waiters--)
+#ifdef PS3_CV_SKIP_IDLE_SIGNAL
+#  define PS3__CV_ANY(cv) ((cv)->waiters != 0)
+#else
+#  define PS3__CV_ANY(cv) 1
+#endif
+#else   /* the previous layout, for linking one rebuilt file against objects built before this change */
 typedef struct { pthread_mutex_t m; pthread_cond_t c; unsigned gen; } ps3_condvar;
+#  define PS3__CV_ANY(cv) 1
+#endif
 
 static inline void ps3__cv_init(void* p)
 {
@@ -530,6 +555,9 @@ static inline void ps3__cv_init(void* p)
     pthread_mutex_init(&cv->m, NULL);
     pthread_cond_init(&cv->c, NULL);
     cv->gen = 0;
+#ifdef PS3_CV_HAS_WAITERS
+    cv->waiters = 0;
+#endif
 }
 static inline ps3_condvar* ps3_cv(CONDITION_VARIABLE* c)
 { return (ps3_condvar*)ps3_lazy_obj((void**)c, sizeof(ps3_condvar), ps3__cv_init); }
@@ -541,7 +569,7 @@ static inline void WakeConditionVariable(CONDITION_VARIABLE* c)
     if (!cv) return;
     pthread_mutex_lock(&cv->m);
     cv->gen++;
-    pthread_cond_signal(&cv->c);
+    if (PS3__CV_ANY(cv)) pthread_cond_signal(&cv->c);
     pthread_mutex_unlock(&cv->m);
 }
 static inline void WakeAllConditionVariable(CONDITION_VARIABLE* c)
@@ -550,7 +578,7 @@ static inline void WakeAllConditionVariable(CONDITION_VARIABLE* c)
     if (!cv) return;
     pthread_mutex_lock(&cv->m);
     cv->gen++;
-    pthread_cond_broadcast(&cv->c);
+    if (PS3__CV_ANY(cv)) pthread_cond_broadcast(&cv->c);
     pthread_mutex_unlock(&cv->m);
 }
 
@@ -564,12 +592,18 @@ static inline BOOL ps3__cv_sleep(ps3_condvar* cv, DWORD ms,
     unsigned g = cv->gen;
     unlock(lock);
     int rc = 0;
+#ifdef PS3_CV_HAS_WAITERS
+    cv->waiters++;
+#endif
     if (ms == INFINITE) {
         while (cv->gen == g && rc == 0) rc = pthread_cond_wait(&cv->c, &cv->m);
     } else {
         struct timespec ts = ps3__deadline_ms(ms);
         while (cv->gen == g && rc == 0) rc = pthread_cond_timedwait(&cv->c, &cv->m, &ts);
     }
+#ifdef PS3_CV_HAS_WAITERS
+    cv->waiters--;
+#endif
     BOOL woke = (cv->gen != g);
     pthread_mutex_unlock(&cv->m);
     relock(lock);
