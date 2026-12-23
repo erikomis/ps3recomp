@@ -3846,28 +3846,43 @@ static void dc_idx_scan(const u8* run, u32 count, int is_u32, int restart, u32 r
     if (restart) *io_cut |= cut;
 }
 /* map[i] = index i of the run - lo. */
-static void dc_idx_to_map(const u8* run, u32 count, int is_u32, u32 lo, u32* map)
+/* map[i] = index - lo. The indices are read from guest memory a second time
+ * (the scan read them first), and another guest thread may have changed them
+ * in between: returns the largest map value written, so the caller can hand
+ * the draw back when one falls outside [0, span) instead of letting the GPU
+ * read past the vertex data. (Wrapped values, index < lo, come out large.) */
+static u32 dc_idx_to_map(const u8* run, u32 count, int is_u32, u32 lo, u32* map)
 {
-    u32 i = 0;
+    u32 i = 0, mx = 0;
 #if defined(__aarch64__)
     const uint32x4_t vlo = vdupq_n_u32(lo);
+    uint32x4_t vmx = vdupq_n_u32(0);
     if (is_u32) {
-        for (; i + 4u <= count; i += 4u)
-            vst1q_u32(map + i, vsubq_u32(vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(run + (size_t)i * 4u))), vlo));
+        for (; i + 4u <= count; i += 4u) {
+            const uint32x4_t m = vsubq_u32(vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(run + (size_t)i * 4u))), vlo);
+            vst1q_u32(map + i, m);
+            vmx = vmaxq_u32(vmx, m);
+        }
     } else {
         for (; i + 8u <= count; i += 8u) {
             const uint16x8_t x = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(run + (size_t)i * 2u)));
-            vst1q_u32(map + i, vsubq_u32(vmovl_u16(vget_low_u16(x)), vlo));
-            vst1q_u32(map + i + 4u, vsubq_u32(vmovl_high_u16(x), vlo));
+            const uint32x4_t m0 = vsubq_u32(vmovl_u16(vget_low_u16(x)), vlo);
+            const uint32x4_t m1 = vsubq_u32(vmovl_high_u16(x), vlo);
+            vst1q_u32(map + i, m0);
+            vst1q_u32(map + i + 4u, m1);
+            vmx = vmaxq_u32(vmx, vmaxq_u32(m0, m1));
         }
     }
+    mx = vmaxvq_u32(vmx);
 #endif
     for (; i < count; i++) {
         u32 v;
         if (is_u32) { u32 x; memcpy(&x, run + (size_t)i * 4u, 4u); v = __builtin_bswap32(x); }
         else        { u16 x; memcpy(&x, run + (size_t)i * 2u, 2u); v = __builtin_bswap16(x); }
         map[i] = v - lo;
+        if (map[i] > mx) mx = map[i];
     }
+    return mx;
 }
 static __attribute__((noinline)) int dc_fetch_indices_fast(void)
 {
@@ -3915,7 +3930,9 @@ static __attribute__((noinline)) int dc_fetch_indices_fast(void)
     u32* map = rm->occurrence_to_unique;
     for (u32 b = 0; b < dc.n_idx; b++) {
         if (!runs[b]) continue;
-        dc_idx_to_map(runs[b], dc.idx[b].count, is_u32, lo, map);
+        /* Changed under us since the scan (another guest thread): the
+         * general path takes the draw. */
+        if (dc_idx_to_map(runs[b], dc.idx[b].count, is_u32, lo, map) >= (u32)span) return 0;
         map += dc.idx[b].count;
     }
     const u32 base_index = rsx_dsp_vertex_data_base_index(&g.rsx);
