@@ -124,7 +124,12 @@ extern u32 ppu_vm_size;
 
 #define ENG_MAX_SURFACES   64
 #define ENG_MAX_ZDEPTHS    64
-#define ENG_MAX_TEXTURES   RSX_DRAW_ENGINE_TEXTURE_CACHE
+/* Storage for up to ENG_MAX_TEXTURES entries; the live capacity is
+ * eng_tex_cap(): RSX_DRAW_ENGINE_TEXTURE_CACHE unless PS3RECOMP_ENG_TEXCACHE=N
+ * (clamped to 64..ENG_MAX_TEXTURES). A view whose working set is past the
+ * capacity evicts and re-creates textures every frame: inFAMOUS 2's canal
+ * from a post, ~90 a frame on the tablet, 120 ms frames. */
+#define ENG_MAX_TEXTURES   4096u
 #define ENG_MAX_VTEXTURES  64
 #define ENG_MAX_PIPELINES  8192
 #define ENG_MAX_BATCHES    256
@@ -1787,6 +1792,18 @@ static inline u32 eng_tkey(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     k ^= k >> 33; k *= 0xFF51AFD7ED558CCDull; k ^= k >> 33;
     return (u32)k & (ENG_TIDX_SIZE - 1u);
 }
+static u32 eng_tex_cap(void)
+{
+    static u32 cap;
+    if (__builtin_expect(!cap, 0)) {
+        const char* v = getenv("PS3RECOMP_ENG_TEXCACHE");
+        long n = v && *v ? strtol(v, NULL, 0) : (long)RSX_DRAW_ENGINE_TEXTURE_CACHE;
+        if (n < 64) n = 64;
+        if (n > (long)ENG_MAX_TEXTURES) n = (long)ENG_MAX_TEXTURES;
+        cap = (u32)n;
+    }
+    return cap;
+}
 static void eng_tidx_rebuild(void)
 {
     memset(s_tidx, 0, sizeof s_tidx);
@@ -1932,7 +1949,7 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
 
     u32 index;
     u32 evicted = 0;
-    if (g.n_textures < ENG_MAX_TEXTURES) {
+    if (g.n_textures < eng_tex_cap()) {
         index = g.n_textures++;
     } else {
         index = 0;

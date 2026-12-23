@@ -854,6 +854,7 @@ static void vk_eb_recorded(void);   /* one more command in the open batch */
 static void vk_eb_release(void);    /* engine shutdown: rings and pool */
 static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src, size_t tight,
                         u32 rows, u32 row_bytes);   /* -2: not batched, do it the old way */
+static int vk_eb_image_init(VkImage img);   /* -2: not batched, do it the old way */
 
 static void vk_dc_invalidate(int gpu_idle);
 static void vk_dc_evict_views(VkImageView* views, unsigned n, int gpu_idle);
@@ -4536,9 +4537,14 @@ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
     o->kind = VK_ENG_TEXTURE; o->fmt = vfu; o->soft_bc = soft_bc; o->w = w; o->h = h; o->cube = (u8)cube; o->mips = mips;
     o->bpp = bc ? 0 : bpp; o->block = bc ? bpp : 0;
     /* UNDEFINED -> GENERAL for every level and face before the uploads arrive. */
-    if (vk_begin()) goto fail;
-    vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
-    if (vk_submit_and_wait()) goto fail;
+    {   const int b = vk_eb_image_init(o->im.img);
+        if (b == -1) goto fail;
+        if (b == -2) {
+            if (vk_begin()) goto fail;
+            vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+            if (vk_submit_and_wait()) goto fail;
+        }
+    }
     return hd;
 fail:
     vk_destroy_image(&o->im);
@@ -4585,9 +4591,14 @@ static u32 vk_eng_texture_create_3d(void* user, rsx_be_format fmt, u32 w, u32 h,
         goto fail;
     o->kind = VK_ENG_TEXTURE; o->fmt = vf; o->w = w; o->h = h; o->cube = 2; o->mips = mips;
     o->bpp = bpp; o->block = 0; o->depth3d = depth;
-    if (vk_begin()) goto fail;
-    vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
-    if (vk_submit_and_wait()) goto fail;
+    {   const int b = vk_eb_image_init(o->im.img);
+        if (b == -1) goto fail;
+        if (b == -2) {
+            if (vk_begin()) goto fail;
+            vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+            if (vk_submit_and_wait()) goto fail;
+        }
+    }
     return hd;
 fail:
     vk_destroy_image(&o->im);
@@ -7231,6 +7242,22 @@ static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src,
     region->bufferOffset = off;
     pvkCmdCopyBufferToImage(s_vk.cmd, s_eb.sb.buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, region);
     vk_barrier_image(img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+    if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();
+    return 0;
+}
+
+/* A new texture's one-time UNDEFINED -> GENERAL, recorded into the open batch
+ * ahead of its uploads (vk_eb_upload) instead of flushing the batch and
+ * waiting on a submission of its own: two GPU waits per texture, ~180 a frame
+ * where inFAMOUS 2's texture cache churns (canal from a post, tablet). The
+ * barrier breaks an open pass like any other. VK_TEX_INIT_BATCH=0: as before. */
+static int vk_eb_image_init(VkImage img)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("VK_TEX_INIT_BATCH"); on = !(e && *e == '0'); }
+    if (!on || !vk_eb_active()) return -2;
+    if (!s_eb_pending && vk_begin()) return -1;
+    vk_barrier_image(img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
     if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();
     return 0;
 }
