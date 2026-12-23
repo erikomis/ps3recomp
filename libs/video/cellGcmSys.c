@@ -1908,8 +1908,34 @@ void gcm_forget_spu_blocks(void)
     s_spu_blk_w = 0;
 }
 
+/* GCM_FIFO_BADWORD_WAIT_MS (see gcm_fifo_bad_wait): the walker's wait at a
+ * word that is not a command. Default 500; 0 = the old handling (skip an
+ * unknown word, resync at once on a branch to unmapped IO). */
+static int gcm_fifo_badword_wait_ms(void)
+{
+    static int ms = -1;
+    if (__builtin_expect(ms < 0, 0)) {
+        const char* e = getenv("GCM_FIFO_BADWORD_WAIT_MS");
+        ms = e ? atoi(e) : 500;
+        if (ms < 0) ms = 0;
+    }
+    return ms;
+}
+
+/* The last SPU PUTs, for the bad-word report: when the walker stops on a word
+ * that is not a command, which DMA (if any) wrote that word, and when --
+ * before the walker read it, or after (it read a block its writer had not
+ * finished). Recorded only while the bad-word wait is on. */
+#define GCM_PUTLOG_N 256
+static struct { u32 ea, size; unsigned long long ms; } s_putlog[GCM_PUTLOG_N];
+static volatile unsigned s_putlog_w;
+
 void gcm_note_spu_put(u32 ea, u32 size)
 {
+    if (gcm_fifo_badword_wait_ms()) {
+        const unsigned i = __atomic_fetch_add(&s_putlog_w, 1u, __ATOMIC_RELAXED) % GCM_PUTLOG_N;
+        s_putlog[i].ea = ea; s_putlog[i].size = size; s_putlog[i].ms = ps3_ms_now();
+    }
     /* The label a parked ACQUIRE waits for, written by this PUT: ring. */
     if (s_sema_live && s_db_sema_la - ea < size && vm_read32(s_db_sema_la) == s_db_sema_v)
         gcm_db_event(GCM_DB_SEMA);
@@ -2021,6 +2047,138 @@ static void gcm_fifo_dump_around(u32 getoff)
         fprintf(stderr, "[FIFODUMP] %+3d io=%08X w=%08X%s\n",
                 k, io, vm_read32(ea), k ? "" : "   <-- bad word");
     }
+}
+
+/* ---- A word that is not a command: wait for its writer -------------------
+ *
+ * inFAMOUS 2 froze for good on the Android tablet while Cole walked off the
+ * pier (2026-12-23, Wk0): the walker followed its CALLs and JUMPs into main
+ * memory, decoded words there that were no command -- six of them as NV308A
+ * inline writes into guest memory, the data SPU code -- and then met
+ * "CALL" 0xBC24F1CA, a negative float. The unmapped-CALL resync went to put
+ * and nothing was ever presented again. The touch-control run of 2026-12-21
+ * (touchI2) shows how the walker gets there: it CALLed into a block at IO
+ * 0x5F2400, stopped twice on the self-JUMP park at 0x5F2520 as it should,
+ * then found the park overwritten by the next commands (0x00041740 0x1432,
+ * the vertex format) -- followed at 0x5F2528 by floats (0xBC85079C ...), the
+ * words of whatever that memory held before. The writer appends over its own
+ * park and had stored the first of the new words, not the rest: the walker
+ * caught up with a block that was still being written.
+ *
+ * The hardware reads exactly what is there too, but RPCS3, which met the same
+ * thing in many titles, does not decode garbage: on an invalid command it
+ * puts `get` back, sleeps a little and reads again (recover_fifo), and calls
+ * the FIFO dead only after 20 such recoveries within 2 s. Do the same here,
+ * without rewinding (the words before the bad one were good and are done):
+ * stop on the bad word without consuming it, as on a park, and re-read it
+ * every pass. A writer that is mid-way finishes and the walk goes on; a word
+ * still bad after GCM_FIFO_BADWORD_WAIT_MS (default 500, counted like the
+ * park grace, process stalls excluded) gets the old handling (a resync to
+ * put for branches, and now also for other bad words, whose old "skip a word
+ * and decode the next one" walked on through garbage -- inline writes, label
+ * releases, fences with random values). GCM_FIFO_BADWORD_WAIT_MS=0 restores
+ * the old behaviour exactly.
+ *
+ * A bad word is: a CALL or JUMP to unmapped IO; a header with bits 31-29
+ * other than 000/001/010; a method header with bit 17, 16, 1 or 0 set (a
+ * method is a dword address below 0x10000, so libgcm never sets them; 0x20000
+ * alone is RETURN, decoded before). RPCS3's RSX_METHOD_NON_METHOD_CMD_MASK
+ * is the same test (0xA0030003). */
+static struct {
+    int active, rewritten;
+    u32 off, word, first_word;
+    unsigned long long since;
+    gcm_run_clock run;
+} s_bw;
+static unsigned s_bw_waits, s_bw_fixed, s_bw_gaveup;
+
+static void gcm_fifo_bad_report(const char* kind, u32 off, u32 w, u32 put)
+{
+    static int n = 0;
+    if (!PS3_LOG_FIRST(n, 6)) return;
+    fprintf(stderr, "[cellGcmSys] FIFO bad word 0x%08X at 0x%08X (%s, put=0x%08X ret=0x%08X) -- "
+            "not decoded, waiting up to %d ms for its writer\n",
+            w, off, kind, put, s_fifo_calloff, gcm_fifo_badword_wait_ms());
+    /* How the walker got here: the last 24 words it consumed. */
+    for (u32 t = GCM_TRACE_N - 24; t < GCM_TRACE_N; t++) {
+        const u32 k = (s_tr_i + t) % GCM_TRACE_N;
+        if (!s_tr_w[k]) continue;
+        fprintf(stderr, "[badword] step io=%08X w=%08X\n", s_tr_off[k], s_tr_w[k]);
+    }
+    for (int k = -8; k <= 8; k++) {
+        const u32 io = off + (u32)(k * 4), ea = gcm_io2ea(io);
+        if (ea) fprintf(stderr, "[badword] %+3d io=%08X ea=%08X w=%08X%s\n", k, io, ea, vm_read32(ea),
+                        k ? "" : "   <-- stopped here");
+    }
+    /* Did an SPU DMA write here lately? (none: a PPU store, or nobody) */
+    const u32 ea = gcm_io2ea(off);
+    const unsigned long long now = ps3_ms_now();
+    const unsigned w_end = s_putlog_w;
+    for (unsigned j = 0; ea && j < GCM_PUTLOG_N; j++) {
+        const unsigned i = (w_end - 1u - j) % GCM_PUTLOG_N;
+        const u32 pe = s_putlog[i].ea, ps = s_putlog[i].size;
+        if (ps && pe < ea + 0x40u && pe + ps + 0x40u > ea)
+            fprintf(stderr, "[badword] SPU PUT ea=%08X size=0x%X %llu ms ago\n", pe, ps, now - s_putlog[i].ms);
+    }
+}
+
+/* 1 = stop this pass on the bad word at s_fifo_getoff; 0 = give it the old
+ * handling (wait off, or the wait ran out). */
+static int gcm_fifo_bad_wait(const char* kind, u32 ea, u32 w, u32 put)
+{
+    const int ms = gcm_fifo_badword_wait_ms();
+    if (!ms) return 0;
+    const unsigned long long now = ps3_ms_now();
+    if (s_bw.rewritten && s_bw.off == s_fifo_getoff) {
+        s_bw.active = 1; s_bw.rewritten = 0;  /* rewritten, still bad: same wait */
+    }
+    if (!s_bw.active || s_bw.off != s_fifo_getoff) {
+        s_bw.active = 1; s_bw.rewritten = 0; s_bw.off = s_fifo_getoff; s_bw.word = s_bw.first_word = w;
+        s_bw.since = now; gcm_run_clock_start(&s_bw.run, now);
+        s_bw_waits++;
+        gcm_fifo_bad_report(kind, s_fifo_getoff, w, put);
+    } else {
+        s_bw.word = w;
+        if (gcm_run_clock_ms(&s_bw.run, now) >= (unsigned long long)ms) {
+            static int n = 0;
+            if (PS3_LOG_FIRST(n, 8))
+                fprintf(stderr, "[cellGcmSys] FIFO bad word at 0x%08X still 0x%08X after %llu ms -- "
+                        "old handling (%s)\n", s_bw.off, w, now - s_bw.since, kind);
+            s_bw.active = 0; s_bw_gaveup++;
+            return 0;
+        }
+    }
+    /* Parked, as far as the watchdogs and the doorbell are concerned: the
+     * stuck-get counter must not fire on it, and a change of the word rings. */
+    s_park_pass = 1;
+    s_db_park_ea = ea; s_db_park_w = w; s_db_park_live = 1;
+    return 1;
+}
+
+/* At every word the walker reads: has it left a bad word, or was the word
+ * rewritten while it waited? */
+static inline void gcm_fifo_bad_check(u32 w)
+{
+    if (__builtin_expect(!(s_bw.active | s_bw.rewritten), 1)) return;
+    if (s_fifo_getoff != s_bw.off) { s_bw.active = s_bw.rewritten = 0; return; }   /* moved on */
+    if (!s_bw.active || w == s_bw.word) return;
+    /* The writer got there. What follows was written before this word, or
+     * with it: read it after. */
+    atomic_thread_fence(memory_order_acquire);
+    s_bw_fixed++;
+    static int n = 0;
+    if (PS3_LOG_FIRST(n, 16)) {
+        fprintf(stderr, "[cellGcmSys] FIFO bad word at 0x%08X rewritten after %llu ms: 0x%08X -> 0x%08X "
+                "(%u waits, %u rewritten, %u gave up)\n", s_bw.off, ps3_ms_now() - s_bw.since,
+                s_bw.first_word, w, s_bw_waits, s_bw_fixed, s_bw_gaveup);
+        for (int k = 0; k < 8; k++) {
+            const u32 ea = gcm_io2ea(s_bw.off + (u32)(k * 4));
+            if (ea) fprintf(stderr, "[badword] now +%d io=%08X w=%08X\n", k, s_bw.off + (u32)(k * 4), vm_read32(ea));
+        }
+    }
+    /* Decoded as usual now. Still bad: gcm_fifo_bad_wait goes on with the
+     * same clock; good: the walker moves on and the next word clears this. */
+    s_bw.active = 0; s_bw.rewritten = 1;
 }
 
 
@@ -2427,6 +2585,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
             break;
         }
         u32 w = vm_read32(ea);
+        gcm_fifo_bad_check(w);
         /* Only remember offsets BELOW put -- those are positions in the
          * ring the title is writing. A park in another region is where the
          * walker gave up, not how far it got through the ring. */
@@ -2451,8 +2610,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
          * same `put` it inherited a grace that had already run out, so the
          * jump-park resync could fire on a park that was seconds old. */
         if (s_park_off && (s_fifo_getoff != s_park_off || !is_jump ||
-                           jump_tgt != s_park_off))
+                           jump_tgt != s_park_off)) {
+            /* Patched: what the writer stored before the patch must be read
+             * after it (arm64 reorders loads; same knob as the bad-word wait). */
+            if (s_fifo_getoff == s_park_off && gcm_fifo_badword_wait_ms())
+                atomic_thread_fence(memory_order_acquire);
             gcm_park_left(s_fifo_getoff == s_park_off);
+        }
 
         if ((w & 0xFFFF0000u) == 0xFEAD0000u) {
             /* lv1 driver flip: statically-linked libgcm cellGcmSetFlip writes
@@ -2509,7 +2673,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
               if (_rd) fprintf(stderr, "[JMP] %08X -> %08X (put=%08X)\n",
                                s_fifo_getoff, jump_tgt, put); }
             { u32 tgt = jump_tgt;
-              if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("JUMP", tgt, w); gcm_fifo_dump_around(s_fifo_getoff); gcm_fifo_resync_why("unmapped-JUMP", &s_fifo_getoff, put); break; }
+              if (!gcm_io2ea(tgt)) {
+                  if (gcm_fifo_bad_wait("JUMP to unmapped IO", ea, w, put)) { why = "bad-word"; break; }
+                  gcm_fifo_bad_branch("JUMP", tgt, w); gcm_fifo_dump_around(s_fifo_getoff); gcm_fifo_resync_why("unmapped-JUMP", &s_fifo_getoff, put); break; }
               /* A JUMP to its own address is the "park the RSX here" idiom:
                * the title leaves it at the write head so the GPU stops if it
                * catches up, and overwrites it when the next segment is
@@ -2559,7 +2725,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
         }
         if ((w & 3) == 2) {                    /* CALL: offset | 2 */
             { u32 tgt = w & 0x1FFFFFFCu;
-              if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
+              if (!gcm_io2ea(tgt)) {
+                  if (gcm_fifo_bad_wait("CALL to unmapped IO", ea, w, put)) { why = "bad-word"; break; }
+                  gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_dump_around(s_fifo_getoff); gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
               s_fifo_calloff = s_fifo_getoff + 4;
               s_fifo_getoff  = tgt; }
             continue;
@@ -2568,6 +2736,17 @@ static void gcm_rsx_process_fifo_unlocked(void)
             s_fifo_getoff = s_fifo_calloff;
             s_fifo_calloff = 0;
             continue;
+        }
+        if ((type == 0 || type == 2) && __builtin_expect((w & 0x00030003u) != 0, 0) &&
+            gcm_fifo_badword_wait_ms()) {
+            /* Not a method header (bits 17/16/1/0 are never set by libgcm):
+             * wait for the writer; when the wait runs out, resync instead of
+             * executing it with whatever count and method it decodes to. */
+            if (gcm_fifo_bad_wait("reserved bits in a method header", ea, w, put)) { why = "bad-word"; break; }
+            gcm_fifo_dump_around(s_fifo_getoff);
+            gcm_fifo_resync_why("bad-word", &s_fifo_getoff, put);
+            why = "bad-word";
+            break;
         }
         if (type == 0 || type == 2) {          /* method (incrementing / NI) */
             u32 count  = (w >> 18) & 0x7FF;
@@ -2868,6 +3047,16 @@ static void gcm_rsx_process_fifo_unlocked(void)
         }
         { static int _uw = 0; if (PS3_LOG_FIRST(_uw, 16) && getenv("RTT_DUMP"))
             fprintf(stderr, "[FIFOUW] unknown word 0x%08X at getoff 0x%X\n", w, s_fifo_getoff); }
+        if (gcm_fifo_badword_wait_ms()) {
+            /* Bits 31-29 = 011..111: no command at all. Wait for the writer;
+             * then resync (skipping a word at a time decoded the garbage
+             * behind it). */
+            if (gcm_fifo_bad_wait("no command type", ea, w, put)) { why = "bad-word"; break; }
+            gcm_fifo_dump_around(s_fifo_getoff);
+            gcm_fifo_resync_why("bad-word", &s_fifo_getoff, put);
+            why = "bad-word";
+            break;
+        }
         s_fifo_getoff += 4;                    /* unknown word: skip */
     }
 
