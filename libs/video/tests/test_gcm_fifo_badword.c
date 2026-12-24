@@ -39,6 +39,7 @@ ps3_guest_caller_fn g_ps3_guest_caller;
 PPU_THREAD_LOCAL ppu_context* g_active_ctx;
 u32 g_rsx_last_reference;
 void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
+int (*g_spu_put_order_hook)(uint32_t ea, uint32_t size, const uint8_t* src, uint32_t* offs, int max);
 void rsx_raise_user_cmd(uint32_t arg) { (void)arg; }
 void ppu_dump_bctrl_ring(uint32_t n, const char* why) { (void)n; (void)why; }
 void ppu_dump_guest_stack(ppu_context* c, const char* why) { (void)c; (void)why; }

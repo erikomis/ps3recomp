@@ -267,6 +267,14 @@ void (*g_spu_out_mbox_hook)(uint32_t group_id, uint32_t spu_id,
  * installed, so a title with no SPU-built FIFO pays nothing. */
 void (*g_spu_put_hook)(uint32_t ea, uint32_t size) = 0;
 
+/* Asked before an MFC PUT is copied: the offsets of destination words to
+ * store last (spu_dma.h). The GCM layer installs it so that an SPU filling a
+ * command-buffer hole the RSX walker is parked in replaces the park only once
+ * the rest of the fill is in place (GCM_SPU_PUT_PARK_LAST, cellGcmSys.c).
+ * NULL: every PUT is one ascending copy, as before. */
+int (*g_spu_put_order_hook)(uint32_t ea, uint32_t size, const uint8_t* src,
+                            uint32_t* offs, int max) = 0;
+
 void spu_halt(spu_context* ctx)
 {
     /* T-0001 (2026-10-08): a halt with an interrupt register save still

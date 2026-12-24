@@ -85,6 +85,39 @@ static inline void gm_copy_to(uint8_t* g, const void* src, size_t n)
     for (; i < n; i++) gm_store8(g + i, s[i]);
 }
 
+/* host -> guest with some 4-byte words stored last: offs[0..k) are ascending,
+ * 4-aligned byte offsets into the destination. Everything else is copied
+ * first (gm_copy_to_except_words); then each listed word, highest first,
+ * after a release fence (gm_store_words_last). A reader that sees one of
+ * those words new and reads on with acquire sees every byte stored before it.
+ * Two halves so a test can stand between them, as a preempted writer does. */
+static inline void gm_copy_to_except_words(uint8_t* g, const void* src, size_t n,
+                                           const uint32_t* offs, int k)
+{
+    const uint8_t* s = (const uint8_t*)src;
+    size_t at = 0;
+    for (int i = 0; i < k; i++) {
+        if (offs[i] > at) gm_copy_to(g + at, s + at, offs[i] - at);
+        at = (size_t)offs[i] + 4u;
+    }
+    if (n > at) gm_copy_to(g + at, s + at, n - at);
+}
+static inline void gm_store_words_last(uint8_t* g, const void* src, const uint32_t* offs, int k)
+{
+    const uint8_t* s = (const uint8_t*)src;
+    for (int i = k - 1; i >= 0; i--) {
+        uint32_t v; memcpy(&v, s + offs[i], 4);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        gm_store32(g + offs[i], v);
+    }
+}
+static inline void gm_copy_to_words_last(uint8_t* g, const void* src, size_t n,
+                                         const uint32_t* offs, int k)
+{
+    gm_copy_to_except_words(g, src, n, offs, k);
+    gm_store_words_last(g, src, offs, k);
+}
+
 /* A guest store of n bytes from a host buffer: one atomic access for the
  * natural sizes, a word-wise copy otherwise. */
 static inline void gm_store_bytes(uint8_t* g, const void* src, size_t n)

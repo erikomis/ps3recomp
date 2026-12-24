@@ -416,6 +416,8 @@ static const int s_valid_pitch_count = sizeof(s_valid_pitches) / sizeof(s_valid_
  * API implementations -- Initialization
  * -----------------------------------------------------------------------*/
 
+static int gcm_spu_put_park_last(void);   /* GCM_SPU_PUT_PARK_LAST, with the walker */
+
 /* NID: 0xB2E761D4 */
 s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
 {
@@ -501,6 +503,10 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
       void gcm_forget_spu_blocks(void);
       gcm_forget_spu_blocks();
       g_spu_put_hook = gcm_note_spu_put; }
+    /* GCM_SPU_PUT_PARK_LAST: an SPU fill of a parked hole stores the park last. */
+    { extern int (*g_spu_put_order_hook)(u32 ea, u32 size, const u8* src, u32* offs, int max);
+      int gcm_spu_put_order(u32 ea, u32 size, const u8* src, u32* offs, int max);
+      g_spu_put_order_hook = gcm_spu_put_park_last() ? gcm_spu_put_order : 0; }
 
     s_gcm_initialized = 1;
     return CELL_OK;
@@ -1957,6 +1963,118 @@ void gcm_note_spu_put(u32 ea, u32 size)
     s_spu_blk_w = (s_spu_blk_w + 1) % GCM_SPU_BLK_N;
 }
 
+/* ---- An SPU fills a command-buffer hole the RSX is parked in ---------------
+ *
+ * inFAMOUS 2's Edge geometry writes each draw into a hole the PPU reserved in
+ * a main-memory command block: the PPU writes the draw's head (vertex array
+ * offsets 0x168C/0x16A0), then a self-JUMP park where the hole starts, and the
+ * SPU fills the hole later with ONE PUT (0xF0 bytes: vertex format 0x1740,
+ * array offsets, index array 0x181C, BEGIN_END/DRAW/END, a back-end label
+ * release 0x1D6C/0x1D74, NOP padding). Its first word replaces the park. The
+ * RSX parks there until the fill arrives; on a PS3 the DMA lands in whole
+ * 128-byte lines, faster than the RSX can run through them.
+ *
+ * Our PUT is a copy of ascending 8-byte stores (gm_copy_to), and on the
+ * tablet the SPU thread can be preempted inside it. The walker then sees the
+ * park replaced by the first doubleword and the words behind it still holding
+ * the memory's old contents -- in all four Android logs that have it (touchI2
+ * 0x5F2520, Pbase 0x10E610 and 0x55E400, Xc3072 0x73980, Pfifo 0x536D50) the
+ * first doubleword was new and the next one old. An old word that happens to
+ * decode as a command (0 = NOP in Pbase, 0x47000000 = 448-word method in
+ * Pfifo) moves the walker off the command boundaries, it stops on data that
+ * never changes, the bad-word wait runs out, and the resync to put drops the
+ * label releases the SPUs wait on: the freeze.
+ *
+ * GCM_SPU_PUT_PARK_LAST (default 1; 0 = the old copy and walker):
+ *  - a PUT into an IO page the walker has decoded commands in, over a word
+ *    that is a self-JUMP of its own IO address, stores every other word first
+ *    and the park word(s) last, highest first, each after a release fence.
+ *    The walker therefore sees the park until the whole fill is there. The
+ *    MFC promises no order inside one transfer, so this is an order a PS3
+ *    could produce too.
+ *  - the walker reads each command header with acquire (a fill whose park it
+ *    never saw still reads complete), always fences when it leaves a park
+ *    through its patch, and fences after a satisfied semaphore ACQUIRE (what
+ *    the label guards was written before the label). */
+static int gcm_spu_put_park_last(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) { const char* e = getenv("GCM_SPU_PUT_PARK_LAST"); on = !(e && *e == '0'); }
+    return on;
+}
+/* 1 MB IO pages the walker has decoded a command in. Only PUTs into those are
+ * looked at, so the SPU's image/light-buffer PUTs pay one byte load. */
+static unsigned char s_cmd_pages[512];
+static u32 s_cmd_page_last = 0xFFFFFFFFu;               /* walker thread only */
+static inline void gcm_cmd_page_mark(u32 io)
+{
+    const u32 pg = (io >> 20) & 511u;
+    if (pg != s_cmd_page_last) { s_cmd_page_last = pg; __atomic_store_n(&s_cmd_pages[pg], 1, __ATOMIC_RELAXED); }
+}
+
+/* g_spu_put_order_hook (runtime/spu/spu_dma.h): before an SPU PUT of `size`
+ * bytes from `src` (local store, guest byte order) to `ea` is copied, the
+ * offsets of the words it must store last; returns how many (<= max). */
+int gcm_spu_put_order(u32 ea, u32 size, const u8* src, u32* offs, int max)
+{
+    if (size < 8 || size > 0x4000u) return 0;
+    u32 room = 0;
+    const u32 io = gcm_ea2io_range(ea, &room);
+    if (io == 0xFFFFFFFFu || size > room) return 0;
+    if (!__atomic_load_n(&s_cmd_pages[(io >> 20) & 511u], __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&s_cmd_pages[((io + size - 1u) >> 20) & 511u], __ATOMIC_RELAXED)) return 0;
+    const int nj = gcm_fifo_jump_new();
+    int n = 0;
+    for (u32 o = (0u - ea) & 3u; o + 4u <= size && n < max; o += 4u) {
+        u32 t;
+        if (gcm_fifo_jump_target(vm_read32(ea + o), &t, nj) && t == io + o) offs[n++] = o;
+    }
+    /* What the first tablet run must show: hole fills land on a park. A fill
+     * that looks like one (its first word a method header) with no park under
+     * it means the guard is somewhere else -- report those too. */
+    if (n) {
+        static int k = 0;
+        if (PS3_LOG_FIRST(k, 4))
+            fprintf(stderr, "[cellGcmSys] SPU PUT ea=0x%08X size=0x%X lands on a park at io 0x%08X: "
+                    "park stored last (GCM_SPU_PUT_PARK_LAST)\n", ea, size, io + offs[0]);
+    } else {
+        const u32 nw = src ? ((u32)src[0] << 24 | (u32)src[1] << 16 | (u32)src[2] << 8 | src[3]) : 0u;
+        static int k = 0;
+        if (__atomic_load_n(&k, __ATOMIC_RELAXED) < 6 && src && ((ea | size) & 3u) == 0 &&
+            (nw >> 29) == 0 && (nw & 0xA0030003u) == 0 && ((nw >> 18) & 0x7FFu) != 0) {
+            if (PS3_LOG_FIRST(k, 6))
+                fprintf(stderr, "[cellGcmSys] SPU PUT ea=0x%08X size=0x%X (io 0x%08X) writes commands "
+                        "(first 0x%08X) over 0x%08X, no park under it\n", ea, size, io, nw, vm_read32(ea));
+        }
+    }
+    return n;
+}
+
+/* GCM_FIFO_BADWORD_REWIND (default 1, needs the bad-word wait): while the
+ * walker waits on a bad word, look back along the words it just decoded in a
+ * straight line (each the previous one's header + its count, no branch). One
+ * whose memory now differs from what was read, inside an SPU PUT that landed
+ * around the wait, is where it read a fill its writer had not finished
+ * (Pbase: 0x10E618 read as 0, now 0x00041680; Pfifo: 0x536D58 read as
+ * 0x47000000). Walk again from there instead of waiting on the data word the
+ * misread led to. 0 = never rewind. */
+static int gcm_fifo_badword_rewind(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) { const char* e = getenv("GCM_FIFO_BADWORD_REWIND"); on = !(e && *e == '0'); }
+    return on;
+}
+#define GCM_REWIND_WINDOW_MS 20ull
+static int gcm_putlog_landed(u32 ea, unsigned long long t0, unsigned long long t1)
+{
+    for (unsigned j = 0; j < GCM_PUTLOG_N; j++) {
+        const u32 pe = s_putlog[j].ea, ps = s_putlog[j].size;
+        const unsigned long long ms = s_putlog[j].ms;
+        if (ps && ea - pe < ps && ms + GCM_REWIND_WINDOW_MS >= t0 && ms <= t1) return 1;
+    }
+    return 0;
+}
+
 /* The recorded block the RSX is being pointed at, or 0xFFFFFFFF.
  *
  * `put` sits at or just past the end of the block the title wants executed --
@@ -2122,6 +2240,40 @@ static void gcm_fifo_bad_report(const char* kind, u32 off, u32 w, u32 put)
     }
 }
 
+/* GCM_FIFO_BADWORD_REWIND (see gcm_fifo_badword_rewind): 1 = s_fifo_getoff
+ * moved back to the word that was misread, the wait is over. */
+static unsigned s_bw_rewound;
+static int gcm_fifo_bad_rewind(unsigned long long now)
+{
+    if (!gcm_fifo_badword_rewind() || !s_bw.active || now > s_bw.since + GCM_REWIND_WINDOW_MS || !s_tr_i) return 0;
+    const u32 avail = s_tr_i < GCM_TRACE_N ? s_tr_i : GCM_TRACE_N;
+    if (s_tr_off[(s_tr_i - 1u) % GCM_TRACE_N] != s_bw.off) return 0;   /* the last word read is the bad one */
+    u32 next_off = s_bw.off, target = 0xFFFFFFFFu, t_old = 0, t_new = 0;
+    for (u32 back = 1; back < avail; back++) {
+        const u32 k = (s_tr_i - 1u - back) % GCM_TRACE_N;
+        const u32 a_off = s_tr_off[k], a_w = s_tr_w[k];
+        if (a_off == next_off) continue;            /* an earlier read of the same word (park, wait) */
+        /* Still the straight line: a method header whose packet ends where the
+         * next read was. A branch, a flip word or a resync ends it. */
+        if (((a_w >> 29) != 0 && (a_w >> 29) != 2) || (a_w & 0x00030003u) ||
+            a_off + 4u + ((a_w >> 18) & 0x7FFu) * 4u != next_off) break;
+        const u32 ea = gcm_io2ea(a_off);
+        if (!ea) break;
+        const u32 now_w = vm_read32(ea);
+        if (now_w != a_w && gcm_putlog_landed(ea, s_bw.since, now)) { target = a_off; t_old = a_w; t_new = now_w; }
+        next_off = a_off;
+    }
+    if (target == 0xFFFFFFFFu) return 0;
+    static int n = 0;
+    if (PS3_LOG_FIRST(n, 8))
+        fprintf(stderr, "[cellGcmSys] FIFO bad word at 0x%08X: the word at 0x%08X was read as 0x%08X before its "
+                "SPU fill landed (now 0x%08X) -- walking again from there (GCM_FIFO_BADWORD_REWIND)\n",
+                s_bw.off, target, t_old, t_new);
+    s_fifo_getoff = target;
+    s_bw.active = 0; s_bw.rewritten = 0; s_bw_rewound++;
+    return 1;
+}
+
 /* 1 = stop this pass on the bad word at s_fifo_getoff; 0 = give it the old
  * handling (wait off, or the wait ran out). */
 static int gcm_fifo_bad_wait(const char* kind, u32 ea, u32 w, u32 put)
@@ -2151,17 +2303,19 @@ static int gcm_fifo_bad_wait(const char* kind, u32 ea, u32 w, u32 put)
     /* Parked, as far as the watchdogs and the doorbell are concerned: the
      * stuck-get counter must not fire on it, and a change of the word rings. */
     s_park_pass = 1;
+    if (gcm_fifo_bad_rewind(now)) return 1;     /* the next pass starts at the misread word */
     s_db_park_ea = ea; s_db_park_w = w; s_db_park_live = 1;
     return 1;
 }
 
 /* At every word the walker reads: has it left a bad word, or was the word
- * rewritten while it waited? */
-static inline void gcm_fifo_bad_check(u32 w)
+ * rewritten while it waited? 1 = s_fifo_getoff was moved back (rewind):
+ * read again there. */
+static inline int gcm_fifo_bad_check(u32 w)
 {
-    if (__builtin_expect(!(s_bw.active | s_bw.rewritten), 1)) return;
-    if (s_fifo_getoff != s_bw.off) { s_bw.active = s_bw.rewritten = 0; return; }   /* moved on */
-    if (!s_bw.active || w == s_bw.word) return;
+    if (__builtin_expect(!(s_bw.active | s_bw.rewritten), 1)) return 0;
+    if (s_fifo_getoff != s_bw.off) { s_bw.active = s_bw.rewritten = 0; return 0; }   /* moved on */
+    if (!s_bw.active || w == s_bw.word) return 0;
     /* The writer got there. What follows was written before this word, or
      * with it: read it after. */
     atomic_thread_fence(memory_order_acquire);
@@ -2176,9 +2330,13 @@ static inline void gcm_fifo_bad_check(u32 w)
             if (ea) fprintf(stderr, "[badword] now +%d io=%08X w=%08X\n", k, s_bw.off + (u32)(k * 4), vm_read32(ea));
         }
     }
+    /* A word before it misread while the same fill was landing: the
+     * rewritten word may sit at no command boundary at all. */
+    if (gcm_fifo_bad_rewind(ps3_ms_now())) return 1;
     /* Decoded as usual now. Still bad: gcm_fifo_bad_wait goes on with the
      * same clock; good: the walker moves on and the next word clears this. */
     s_bw.active = 0; s_bw.rewritten = 1;
+    return 0;
 }
 
 
@@ -2561,6 +2719,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * short of `put` every tick is the signature of a FIFO that can never
      * catch up, and the reason is the whole diagnosis. */
     const char* why = "caught-up";
+    const int park_last = gcm_spu_put_park_last();   /* GCM_SPU_PUT_PARK_LAST */
     while (s_fifo_getoff != put && budget-- > 0) {
         u32 ea = gcm_io2ea(s_fifo_getoff);
         if (!ea) {
@@ -2584,8 +2743,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
             why = "no-io-mapping";
             break;
         }
-        u32 w = vm_read32(ea);
-        gcm_fifo_bad_check(w);
+        /* GCM_SPU_PUT_PARK_LAST: acquire, so the words after this one are not
+         * read older than it (an SPU fill stores its first word last). */
+        u32 w;
+        if (park_last) { w = ps3_bswap32(__atomic_load_n((const u32*)vm_ptr8(ea), __ATOMIC_ACQUIRE));
+                         gcm_cmd_page_mark(s_fifo_getoff); }
+        else w = vm_read32(ea);
+        if (gcm_fifo_bad_check(w)) continue;
         /* Only remember offsets BELOW put -- those are positions in the
          * ring the title is writing. A park in another region is where the
          * walker gave up, not how far it got through the ring. */
@@ -2613,7 +2777,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                            jump_tgt != s_park_off)) {
             /* Patched: what the writer stored before the patch must be read
              * after it (arm64 reorders loads; same knob as the bad-word wait). */
-            if (s_fifo_getoff == s_park_off && gcm_fifo_badword_wait_ms())
+            if (s_fifo_getoff == s_park_off && (gcm_fifo_badword_wait_ms() || park_last))
                 atomic_thread_fence(memory_order_acquire);
             gcm_park_left(s_fifo_getoff == s_park_off);
         }
@@ -2802,7 +2966,12 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         fprintf(stderr, "[SEMA] m=0x%02X v=0x%08X off=0x%X label=0x%08X\n", m, v,
                                 m == 0x64u ? v : s_sema_offset,
                                 vm_read32(GCM_LABEL_GUEST_BASE + ((m == 0x64u ? v : s_sema_offset) & 0xFFFFu))); }
-                    if (m == 0x68u && vm_read32(la) == v) rsx_snap_event(1, s_sema_offset);
+                    if (m == 0x68u && vm_read32(la) == v) {
+                        /* Satisfied: what the label's writer stored before it
+                         * must not be read older than the label (arm64). */
+                        if (park_last) atomic_thread_fence(memory_order_acquire);
+                        rsx_snap_event(1, s_sema_offset);
+                    }
                     /* PS3_FTRACE: an acquire this walker sat on is satisfied now. */
                     if (m == 0x68u && s_ft_sema_t0 && vm_read32(la) == v) {
                         ps3_ft_span(PS3_FT_SEMA, 0, s_sema_offset, v, s_ft_sema_t0, ps3_ft_now());

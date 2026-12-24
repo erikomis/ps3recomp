@@ -801,19 +801,27 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                 if (spu_coh_is_reserved(a)) { span_reserved = 1; break; }
                 if (a == a1) break;
             }
+            /* Words to store last: a self-JUMP park of the RSX walker under
+             * this PUT (g_spu_put_order_hook, GCM_SPU_PUT_PARK_LAST). */
+            uint32_t last_offs[8]; int n_last = 0;
+            { extern int (*g_spu_put_order_hook)(uint32_t, uint32_t, const uint8_t*, uint32_t*, int);
+              int (*oh)(uint32_t, uint32_t, const uint8_t*, uint32_t*, int) = g_spu_put_order_hook;
+              if (oh) n_last = oh((uint32_t)ea, size, (const uint8_t*)ls_ptr, last_offs, 8); }
             if (span_reserved) {
                 /* Every line of the span, so no line is seen half-written: a
                  * 128-byte line is written whole on Cell (mcx X8b). */
                 const uint64_t llm = spu_lockline_mask_range((uint32_t)ea, size);
                 spu_lockline_lock_mask(llm);
-                gm_copy_to((uint8_t*)ea_ptr, ls_ptr, size);
+                if (n_last) gm_copy_to_words_last((uint8_t*)ea_ptr, ls_ptr, size, last_offs, n_last);
+                else gm_copy_to((uint8_t*)ea_ptr, ls_ptr, size);
                 for (uint32_t a = a0; ; a += 128u) {
                     if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
                     if (a == a1) break;
                 }
                 spu_lockline_unlock_mask(llm);
             } else {
-                gm_copy_to((uint8_t*)ea_ptr, ls_ptr, size);
+                if (n_last) gm_copy_to_words_last((uint8_t*)ea_ptr, ls_ptr, size, last_offs, n_last);
+                else gm_copy_to((uint8_t*)ea_ptr, ls_ptr, size);
                 for (uint32_t a = a0; ; a += 128u) {
                     if (spu_coh_is_reserved(a)) {
                         const uint64_t llm = spu_lockline_mask_ea(a);
