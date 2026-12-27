@@ -54,6 +54,7 @@
 
 #include "rsx_vulkan_backend.h"
 #include "rsx_ab.h"   /* PS3RECOMP_AB_PERIOD: [RSX FPS] lines carry ab=1/0/- */
+#include "rsx_vk_img_pool.h"   /* VK_IMG_POOL */
 
 #include "rsx_tex_filter.h"
 #include "rsx_vertex_fetch.h"
@@ -179,6 +180,11 @@ typedef struct vk_image {
     VkImage        img;
     VkDeviceMemory mem;
     VkImageView    view;
+    /* VK_IMG_POOL: set when the image may go back to the pool (vk_ip_*):
+     * what it was created with and its memory's size. */
+    vkip_key       pk;
+    VkDeviceSize   pk_size;
+    u8             pk_on;
 } vk_image;
 
 #define VK_SAMPLER_CACHE 32
@@ -667,7 +673,11 @@ static int vk_find_memory_type(u32 type_bits, VkMemoryPropertyFlags want, u32* o
 /* PS3RECOMP_VK_MEMSTAT=1: every vkAllocateMemory / vkFreeMemory is counted by
  * call site and size, and each time the live total passes another 256 MB the
  * largest (site, size) groups are logged. A leak shows as one group whose
- * live count keeps growing. Off: the calls go straight through. */
+ * live count keeps growing. Off: the calls go straight through.
+ * Churn: every ~5 s (vk_memstat_tick, once a frame) the groups with the most
+ * allocations and frees in that window, per frame. A group is (allocation
+ * line, caller line, size); the caller is the engine site that asked for an
+ * image through vk_create_image_pooled (0 elsewhere). */
 static int vk_memstat_on(void)
 {
     static int on = -1;
@@ -679,10 +689,11 @@ static int vk_memstat_on(void)
 static struct {
     pthread_mutex_t lock;
     struct { VkDeviceMemory m; u32 g; } live[VK_MEMSTAT_SLOTS];   /* open addressing */
-    struct { u32 line; VkDeviceSize size; u32 n; } grp[VK_MEMSTAT_GROUPS];
+    struct { u32 line, caller; VkDeviceSize size; u32 n; u32 na, nf; } grp[VK_MEMSTAT_GROUPS];
     u32 ngrp;
     unsigned long long bytes, next_report;
 } s_vkm = { .lock = PTHREAD_MUTEX_INITIALIZER, .next_report = 256ull << 20 };
+static u32 s_vkm_caller;   /* vk_create_image_pooled's site while it creates (RSX thread) */
 
 static u32 vk_memstat_slot(VkDeviceMemory m)
 {
@@ -695,15 +706,18 @@ static VkResult vk_memstat_alloc(u32 line, VkDevice d, const VkMemoryAllocateInf
     const VkResult r = pvkAllocateMemory(d, ai, cb, out);
     if (r != VK_SUCCESS || !vk_memstat_on()) return r;
     pthread_mutex_lock(&s_vkm.lock);
+    const u32 caller = s_vkm_caller;
     u32 g = 0;
-    while (g < s_vkm.ngrp && !(s_vkm.grp[g].line == line && s_vkm.grp[g].size == ai->allocationSize)) g++;
+    while (g < s_vkm.ngrp && !(s_vkm.grp[g].line == line && s_vkm.grp[g].caller == caller &&
+                               s_vkm.grp[g].size == ai->allocationSize)) g++;
     if (g == s_vkm.ngrp && s_vkm.ngrp < VK_MEMSTAT_GROUPS) {
-        s_vkm.grp[g].line = line; s_vkm.grp[g].size = ai->allocationSize; s_vkm.grp[g].n = 0; s_vkm.ngrp++;
+        s_vkm.grp[g].line = line; s_vkm.grp[g].caller = caller; s_vkm.grp[g].size = ai->allocationSize;
+        s_vkm.grp[g].n = s_vkm.grp[g].na = s_vkm.grp[g].nf = 0; s_vkm.ngrp++;
     }
     if (g < s_vkm.ngrp) {
         for (u32 i = vk_memstat_slot(*out), k = 0; k < VK_MEMSTAT_SLOTS; k++, i = (i + 1u) & (VK_MEMSTAT_SLOTS - 1u))
             if (!s_vkm.live[i].m) { s_vkm.live[i].m = *out; s_vkm.live[i].g = g; break; }
-        s_vkm.grp[g].n++;
+        s_vkm.grp[g].n++; s_vkm.grp[g].na++;
         s_vkm.bytes += ai->allocationSize;
     }
     if (s_vkm.bytes >= s_vkm.next_report) {
@@ -718,7 +732,8 @@ static VkResult vk_memstat_alloc(u32 line, VkDevice d, const VkMemoryAllocateInf
             }
             if (best == VK_MEMSTAT_GROUPS) break;
             shown[best] = 1;
-            VK_LOG("memstat:   line %u, %llu KB x %u = %llu MB\n", s_vkm.grp[best].line,
+            VK_LOG("memstat:   line %u (caller %u), %llu KB x %u = %llu MB\n", s_vkm.grp[best].line,
+                   s_vkm.grp[best].caller,
                    (unsigned long long)s_vkm.grp[best].size >> 10, s_vkm.grp[best].n, bb >> 20);
         }
     }
@@ -733,7 +748,7 @@ static void vk_memstat_free(VkDevice d, VkDeviceMemory m, const VkAllocationCall
         for (u32 i = vk_memstat_slot(m), k = 0; k < VK_MEMSTAT_SLOTS; k++, i = (i + 1u) & (VK_MEMSTAT_SLOTS - 1u)) {
             if (s_vkm.live[i].m == m) {
                 const u32 g = s_vkm.live[i].g;
-                s_vkm.grp[g].n--; s_vkm.bytes -= s_vkm.grp[g].size;
+                s_vkm.grp[g].n--; s_vkm.grp[g].nf++; s_vkm.bytes -= s_vkm.grp[g].size;
                 /* Backward-shift delete keeps the probe chains intact. */
                 u32 hole = i;
                 for (u32 j = (i + 1u) & (VK_MEMSTAT_SLOTS - 1u); s_vkm.live[j].m; j = (j + 1u) & (VK_MEMSTAT_SLOTS - 1u)) {
@@ -750,6 +765,38 @@ static void vk_memstat_free(VkDevice d, VkDeviceMemory m, const VkAllocationCall
         pthread_mutex_unlock(&s_vkm.lock);
     }
     pvkFreeMemory(d, m, cb);
+}
+/* Once a frame (vk_eng_present): every ~5 s, where the allocations and frees
+ * of the window came from, per frame -- the churn a pool would save. */
+static void vk_memstat_tick(void)
+{
+    static u32 frames;
+    static struct timespec t0;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (!frames++) { t0 = now; return; }
+    const double dt = (double)(now.tv_sec - t0.tv_sec) + (double)(now.tv_nsec - t0.tv_nsec) * 1e-9;
+    if (dt < 5.0) return;
+    const double nf = (double)(frames - 1u);
+    pthread_mutex_lock(&s_vkm.lock);
+    unsigned long long na_all = 0, nf_all = 0;
+    for (u32 i = 0; i < s_vkm.ngrp; i++) { na_all += s_vkm.grp[i].na; nf_all += s_vkm.grp[i].nf; }
+    VK_LOG("memstat churn: %.0f frames in %.1f s: %.2f allocations, %.2f frees a frame; %llu MB live\n",
+           nf, dt, (double)na_all / nf, (double)nf_all / nf, s_vkm.bytes >> 20);
+    u8 shown[VK_MEMSTAT_GROUPS] = { 0 };
+    for (int top = 0; top < 8; top++) {
+        u32 best = VK_MEMSTAT_GROUPS, bn = 0;
+        for (u32 i = 0; i < s_vkm.ngrp; i++)
+            if (!shown[i] && s_vkm.grp[i].na + s_vkm.grp[i].nf > bn) { bn = s_vkm.grp[i].na + s_vkm.grp[i].nf; best = i; }
+        if (best == VK_MEMSTAT_GROUPS) break;
+        shown[best] = 1;
+        VK_LOG("memstat churn:   line %u (caller %u), %llu KB: %.2f allocations, %.2f frees a frame, %u live\n",
+               s_vkm.grp[best].line, s_vkm.grp[best].caller, (unsigned long long)s_vkm.grp[best].size >> 10,
+               s_vkm.grp[best].na / nf, s_vkm.grp[best].nf / nf, s_vkm.grp[best].n);
+    }
+    for (u32 i = 0; i < s_vkm.ngrp; i++) s_vkm.grp[i].na = s_vkm.grp[i].nf = 0;
+    pthread_mutex_unlock(&s_vkm.lock);
+    frames = 1; t0 = now;
 }
 #define pvkAllocateMemory(d, ai, cb, out) vk_memstat_alloc(__LINE__, d, ai, cb, out)
 #define pvkFreeMemory(d, m, cb) vk_memstat_free(d, m, cb)
@@ -805,6 +852,221 @@ static int vk_create_image(vk_image* im, VkFormat fmt, u32 w, u32 h,
                            VkImageUsageFlags usage, VkImageAspectFlags aspect)
 {
     return vk_create_image_levels(im, fmt, w, h, 1, usage, aspect);
+}
+
+/* ---------------------------------------------------------------------------
+ * VK_IMG_POOL=1 (read once; default off): the engine's images -- textures,
+ * colour and depth targets, depth snapshots, colour feedback copies -- go
+ * back to a pool (rsx_vk_img_pool.h) where they would have been destroyed
+ * (vk_destroy_image, vk_dq_drain: after the same flush and GPU waits), and a
+ * new image with the same create info and memory properties takes one from
+ * there instead of vkCreateImage + vkAllocateMemory + vkBindImageMemory. The
+ * view is not kept: it is destroyed (and evicted from the descriptor cache)
+ * as before and the new owner makes its own, so a texture can come back with
+ * another crossbar. A pooled image is handed out as if new: every caller
+ * moves it from UNDEFINED (contents discarded) and then clears it, copies
+ * over all of it or uploads its levels, as with a fresh one.
+ *   VK_IMG_POOL_MAX     images kept, at most (default 64, up to 256)
+ *   VK_IMG_POOL_MB      bytes kept, at most (default 64)
+ *   VK_IMG_POOL_AGE     frames an image may wait before it is freed (default 120)
+ *   VK_IMG_POOL_STAT=1  (or PS3RECOMP_VK_FPS) a stats line every ~5 s
+ * The pool is also switched by the in-run A/B (rsx_ab_on, PS3RECOMP_AB_PERIOD),
+ * read once a frame: in an off period nothing is taken or kept and the pool
+ * is emptied, so that period runs as without it. Images made while the
+ * switch is set are marked (pk_on) whichever period made them; a marked
+ * image is kept or destroyed by the period that releases it, and either is
+ * right because the mark carries everything needed to destroy it.
+ * Threads: every image here is made and released on the RSX thread
+ * (vk_eng_*), and the frame tick runs there too (vk_eng_present); the mutex
+ * is for anything that ever does otherwise (shutdown). Uncontended.
+ * -------------------------------------------------------------------------*/
+static struct {
+    pthread_mutex_t mu;
+    vkip_pool p;
+    int stat;
+    struct timespec t0;
+    u32 frames;
+    unsigned long long last_hits, last_misses, last_puts, last_destroyed[VKIP_D__N];
+    struct { u32 line, hits, misses; } site[8];
+} s_ip = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static void vk_ip_destroy_cb(void* ctx, uint64_t img, uint64_t mem)
+{
+    (void)ctx;
+    if (img) pvkDestroyImage(s_vk.device, (VkImage)(uintptr_t)img, NULL);
+    if (mem) pvkFreeMemory(s_vk.device, (VkDeviceMemory)(uintptr_t)mem, NULL);
+}
+
+static u32 vk_ip_env(const char* name, u32 def)
+{
+    const char* e = getenv(name);
+    return (e && *e) ? (u32)strtoul(e, NULL, 10) : def;
+}
+
+static int vk_ip_enabled(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char* e = getenv("VK_IMG_POOL");
+        on = (e && e[0] == '1') ? 1 : 0;
+        if (on) {
+            const u32 n = vk_ip_env("VK_IMG_POOL_MAX", 64u), mb = vk_ip_env("VK_IMG_POOL_MB", 64u),
+                      age = vk_ip_env("VK_IMG_POOL_AGE", 120u);
+            const char* st = getenv("VK_IMG_POOL_STAT");
+            s_ip.stat = (st && st[0] == '1') || getenv("PS3RECOMP_VK_FPS") != NULL;
+            pthread_mutex_lock(&s_ip.mu);
+            vkip_init(&s_ip.p, n, (uint64_t)mb << 20, age, vk_ip_destroy_cb, NULL, rsx_ab_on());
+            pthread_mutex_unlock(&s_ip.mu);
+            VK_LOG("image pool on: up to %u images, %u MB, freed after %u frames unused%s\n",
+                   s_ip.p.max_n, mb, age, rsx_ab_period() > 0.0 ? "; switched by the in-run A/B" : "");
+        }
+    }
+    return on;
+}
+
+static void vk_ip_key(vkip_key* k, const VkImageCreateInfo* ici, VkMemoryPropertyFlags want)
+{
+    memset(k, 0, sizeof *k);
+    k->flags = (uint32_t)ici->flags; k->type = (uint32_t)ici->imageType; k->format = (uint32_t)ici->format;
+    k->w = ici->extent.width; k->h = ici->extent.height; k->d = ici->extent.depth;
+    k->mips = ici->mipLevels; k->layers = ici->arrayLayers; k->samples = (uint32_t)ici->samples;
+    k->tiling = (uint32_t)ici->tiling; k->usage = (uint32_t)ici->usage; k->mem_want = (uint32_t)want;
+}
+
+static void vk_ip_site(u32 line, int hit)
+{
+    for (int i = 0; i < 8; i++) {
+        if (s_ip.site[i].line && s_ip.site[i].line != line) continue;
+        s_ip.site[i].line = line;
+        if (hit) s_ip.site[i].hits++; else s_ip.site[i].misses++;
+        return;
+    }
+}
+
+/* An image (and its bound memory) for `k` out of the pool, view not made:
+ * 1, or 0 when the caller must create one. */
+static int vk_ip_take(u32 site, const vkip_key* k, vk_image* im)
+{
+    uint64_t img = 0, mem = 0, size = 0;
+    pthread_mutex_lock(&s_ip.mu);
+    const int active = s_ip.p.active;
+    const int hit = vkip_take(&s_ip.p, k, &img, &mem, &size);
+    if (active) vk_ip_site(site, hit);
+    pthread_mutex_unlock(&s_ip.mu);
+    if (!hit) return 0;
+    im->img = (VkImage)(uintptr_t)img;
+    im->mem = (VkDeviceMemory)(uintptr_t)mem;
+    im->view = VK_NULL_HANDLE;
+    im->pk = *k; im->pk_size = (VkDeviceSize)size; im->pk_on = 1;
+    return 1;
+}
+
+/* A freshly created image (memory bound) may go back to the pool later. */
+static void vk_ip_mark(vk_image* im, const vkip_key* k, VkDeviceSize size)
+{
+    im->pk = *k; im->pk_size = size; im->pk_on = 1;
+}
+
+/* Where a marked image would be destroyed (its view already gone): into the
+ * pool, or destroyed there when the pool is off or full. */
+static void vk_ip_release(vk_image* im)
+{
+    if (!im->img || !im->mem) {   /* cannot happen: marked only once bound */
+        if (im->img) pvkDestroyImage(s_vk.device, im->img, NULL);
+        if (im->mem) pvkFreeMemory(s_vk.device, im->mem, NULL);
+        return;
+    }
+    pthread_mutex_lock(&s_ip.mu);
+    (void)vkip_put(&s_ip.p, &im->pk, (uint64_t)(uintptr_t)im->img, (uint64_t)(uintptr_t)im->mem,
+                   (uint64_t)im->pk_size);
+    pthread_mutex_unlock(&s_ip.mu);
+}
+
+/* Shutdown: every pooled image freed (the GPU is idle), and the pool off
+ * until the next frame tick, so a late release (a deferred destroy drained
+ * after this) frees its image instead of keeping it. */
+static void vk_ip_drain(void)
+{
+    if (!vk_ip_enabled()) return;
+    pthread_mutex_lock(&s_ip.mu);
+    s_ip.p.active = 0;
+    vkip_drain(&s_ip.p, VKIP_D_OFF);
+    pthread_mutex_unlock(&s_ip.mu);
+}
+
+/* Once a frame on the RSX thread (vk_eng_present): the switch for the next
+ * frame (A/B), the trim, and every ~5 s the stats line. */
+static void vk_ip_tick(void)
+{
+    const int active = rsx_ab_on();
+    pthread_mutex_lock(&s_ip.mu);
+    vkip_tick(&s_ip.p, active);
+    if (s_ip.stat) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (!s_ip.frames++) s_ip.t0 = now;
+        const double dt = (double)(now.tv_sec - s_ip.t0.tv_sec) + (double)(now.tv_nsec - s_ip.t0.tv_nsec) * 1e-9;
+        if (dt >= 5.0) {
+            const double f = (double)(s_ip.frames - 1u);
+            const vkip_pool* p = &s_ip.p;
+            char sites[200]; int o = 0;
+            sites[0] = 0;
+            for (int i = 0; i < 8 && s_ip.site[i].line && o < 160; i++)
+                o += snprintf(sites + o, sizeof sites - (size_t)o, " %u:%.1f/%.1f", s_ip.site[i].line,
+                              s_ip.site[i].hits / f, s_ip.site[i].misses / f);
+            VK_LOG("image pool (ab=%d): %.0f frames in %.1f s: %.2f hits, %.2f misses, %.2f kept a frame; "
+                   "%u held, %llu MB; freed by the pool: %llu full, %llu too big, %llu aged, %llu off; "
+                   "hits/misses a frame by line:%s\n",
+                   active, f, dt, (p->hits - s_ip.last_hits) / f, (p->misses - s_ip.last_misses) / f,
+                   (p->puts - s_ip.last_puts) / f, p->n, (unsigned long long)(p->bytes >> 20),
+                   (unsigned long long)(p->destroyed[VKIP_D_FULL] - s_ip.last_destroyed[VKIP_D_FULL]),
+                   (unsigned long long)(p->destroyed[VKIP_D_BIG] - s_ip.last_destroyed[VKIP_D_BIG]),
+                   (unsigned long long)(p->destroyed[VKIP_D_AGE] - s_ip.last_destroyed[VKIP_D_AGE]),
+                   (unsigned long long)(p->destroyed[VKIP_D_OFF] - s_ip.last_destroyed[VKIP_D_OFF]), sites);
+            s_ip.last_hits = p->hits; s_ip.last_misses = p->misses; s_ip.last_puts = p->puts;
+            memcpy(s_ip.last_destroyed, p->destroyed, sizeof s_ip.last_destroyed);
+            memset(s_ip.site, 0, sizeof s_ip.site);
+            s_ip.frames = 1; s_ip.t0 = now;
+        }
+    }
+    pthread_mutex_unlock(&s_ip.mu);
+}
+
+/* vk_create_image for an engine image that may be pooled (`site`: the
+ * caller's line, for the stats). Pool off: exactly vk_create_image. */
+static int vk_create_image_pooled(u32 site, vk_image* im, VkFormat fmt, u32 w, u32 h,
+                                  VkImageUsageFlags usage, VkImageAspectFlags aspect)
+{
+    if (!vk_ip_enabled()) return vk_create_image(im, fmt, w, h, usage, aspect);
+    const VkImageCreateInfo ici = {   /* as vk_create_image_levels makes it */
+        .flags = vk_image_flags(),
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+        .format = fmt, .extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    vkip_key k;
+    vk_ip_key(&k, &ici, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (vk_ip_take(site, &k, im)) {
+        const VkImageViewCreateInfo vci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im->img,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt,
+            .subresourceRange = { aspect, 0, 1, 0, 1 },
+        };
+        /* failure: the caller's vk_destroy_image puts the image back */
+        VK_CHECK(pvkCreateImageView(s_vk.device, &vci, NULL, &im->view), "vkCreateImageView");
+        return 0;
+    }
+    s_vkm_caller = site;
+    const int rc = vk_create_image(im, fmt, w, h, usage, aspect);
+    s_vkm_caller = 0;
+    if (rc == 0) {
+        VkMemoryRequirements req;
+        pvkGetImageMemoryRequirements(s_vk.device, im->img, &req);
+        vk_ip_mark(im, &k, req.size);
+    }
+    return rc;
 }
 
 static void vk_present_wait_gpu(void);
@@ -873,8 +1135,11 @@ static void vk_destroy_image(vk_image* im)
         pvkDestroyImageView(s_vk.device, im->view, NULL);
         vk_dc_evict_views(&im->view, 1u, 1);
     }
+    if (im->pk_on) vk_ip_release(im);   /* VK_IMG_POOL: kept, or destroyed there */
+    else {
     if (im->img)  pvkDestroyImage(s_vk.device, im->img, NULL);
     if (im->mem)  pvkFreeMemory(s_vk.device, im->mem, NULL);
+    }
     memset(im, 0, sizeof *im);
 }
 
@@ -908,6 +1173,7 @@ static void vk_dq_drain(int all)
         vk_image* im = &s_dq[i].im;
         if (im->img && !waited) { vk_present_wait_gpu(); waited = 1; }
         if (im->view) { pvkDestroyImageView(s_vk.device, im->view, NULL); views[nviews++] = im->view; }
+        if (im->pk_on) { vk_ip_release(im); continue; }   /* VK_IMG_POOL: past the wait above */
         if (im->img)  pvkDestroyImage(s_vk.device, im->img, NULL);
         if (im->mem)  pvkFreeMemory(s_vk.device, im->mem, NULL);
     }
@@ -3787,6 +4053,7 @@ static void vk_eng_shutdown(void* user)
     vk_eng2_shutdown(user);
     for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) vk_eng_release(user, i);
     vk_eng_snapshot_pool_drain();
+    vk_ip_drain();                  /* VK_IMG_POOL: after every release above */
     vk_eb_release();
     vk_destroy_buffer(&s_rb_stage);
     vk_destroy_buffer(&s_up_stage);
@@ -3814,7 +4081,7 @@ static u32 vk_eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32 
     const u32 hd = vk_eng_alloc();
     if (!hd) return 0;
     vk_eng_obj* o = &s_eobj[hd];
-    if (vk_create_image(&o->im, vf, w, h,
+    if (vk_create_image_pooled(__LINE__, &o->im, vf, w, h,
                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                         /* a draw may read it as its own input attachment (vk_fbf_mode) */
@@ -3860,7 +4127,7 @@ static u32 vk_eng_depth_target_create(void* user, u32 w, u32 h)
                               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
         usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (vk_create_image(&o->im, s_vk.depth_format, w, h, usage, s_vk.depth_aspect)) {
+    if (vk_create_image_pooled(__LINE__, &o->im, s_vk.depth_format, w, h, usage, s_vk.depth_aspect)) {
         vk_destroy_image(&o->im); return 0;
     }
     o->kind = VK_ENG_DEPTH; o->fmt = s_vk.depth_format; o->w = w; o->h = h;
@@ -4338,6 +4605,8 @@ static void vk_eng_present(void* user, u32 surface)
     (void)user;
     if (!s_vk.device) return;
     vk_pc_tick();
+    if (vk_ip_enabled()) vk_ip_tick();       /* VK_IMG_POOL: A/B switch, trim, stats */
+    if (vk_memstat_on()) vk_memstat_tick();  /* PS3RECOMP_VK_MEMSTAT: churn per frame */
     vk_clr_resolve_all();             /* whatever is shown, and whatever the post passes read */
     if (s_dq_n) vk_dq_drain(0);
     vk_vb_present_drain();
@@ -4542,6 +4811,10 @@ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
     VkMemoryRequirements req;
     u32 type;
+    const int pool = vk_ip_enabled();   /* VK_IMG_POOL: an image and memory from the pool */
+    vkip_key pk;
+    if (pool) vk_ip_key(&pk, &ici, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (!pool || !vk_ip_take(__LINE__, &pk, &o->im)) {
     if (pvkCreateImage(s_vk.device, &ici, NULL, &o->im.img) != VK_SUCCESS) goto fail;
     pvkGetImageMemoryRequirements(s_vk.device, o->im.img, &req);
     if (vk_find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) &&
@@ -4549,8 +4822,11 @@ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
     VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                                  .allocationSize = req.size, .memoryTypeIndex = type };
     if (pvkAllocateMemory(s_vk.device, &mai, NULL, &o->im.mem) != VK_SUCCESS ||
-        pvkBindImageMemory(s_vk.device, o->im.img, o->im.mem, 0) != VK_SUCCESS ||
-        vk_eng_make_view(o->im.img, vfu, mips, vk_remap(remap, rsx_fmt), cube, &o->im.view))
+        pvkBindImageMemory(s_vk.device, o->im.img, o->im.mem, 0) != VK_SUCCESS)
+        goto fail;
+    if (pool) vk_ip_mark(&o->im, &pk, req.size);
+    }
+    if (vk_eng_make_view(o->im.img, vfu, mips, vk_remap(remap, rsx_fmt), cube, &o->im.view))
         goto fail;
     o->kind = VK_ENG_TEXTURE; o->fmt = vfu; o->soft_bc = soft_bc; o->w = w; o->h = h; o->cube = (u8)cube; o->mips = mips;
     o->bpp = bc ? 0 : bpp; o->block = bc ? bpp : 0;
@@ -4597,6 +4873,10 @@ static u32 vk_eng_texture_create_3d(void* user, rsx_be_format fmt, u32 w, u32 h,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
     VkMemoryRequirements req;
     u32 type;
+    const int pool = vk_ip_enabled();   /* VK_IMG_POOL, as vk_eng_texture_create */
+    vkip_key pk;
+    if (pool) vk_ip_key(&pk, &ici, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (!pool || !vk_ip_take(__LINE__, &pk, &o->im)) {
     if (pvkCreateImage(s_vk.device, &ici, NULL, &o->im.img) != VK_SUCCESS) goto fail;
     pvkGetImageMemoryRequirements(s_vk.device, o->im.img, &req);
     if (vk_find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) &&
@@ -4604,8 +4884,11 @@ static u32 vk_eng_texture_create_3d(void* user, rsx_be_format fmt, u32 w, u32 h,
     VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                                  .allocationSize = req.size, .memoryTypeIndex = type };
     if (pvkAllocateMemory(s_vk.device, &mai, NULL, &o->im.mem) != VK_SUCCESS ||
-        pvkBindImageMemory(s_vk.device, o->im.img, o->im.mem, 0) != VK_SUCCESS ||
-        vk_eng_make_view(o->im.img, vf, mips, vk_remap(remap, rsx_fmt), 2, &o->im.view))
+        pvkBindImageMemory(s_vk.device, o->im.img, o->im.mem, 0) != VK_SUCCESS)
+        goto fail;
+    if (pool) vk_ip_mark(&o->im, &pk, req.size);
+    }
+    if (vk_eng_make_view(o->im.img, vf, mips, vk_remap(remap, rsx_fmt), 2, &o->im.view))
         goto fail;
     o->kind = VK_ENG_TEXTURE; o->fmt = vf; o->w = w; o->h = h; o->cube = 2; o->mips = mips;
     o->bpp = bpp; o->block = 0; o->depth3d = depth;
@@ -4807,7 +5090,7 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
             reused = 1;
             break;
         }
-    if (!reused && vk_create_image(&o->im, t->fmt, t->w, t->h,
+    if (!reused && vk_create_image_pooled(__LINE__, &o->im, t->fmt, t->w, t->h,
                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                    VK_IMAGE_ASPECT_COLOR_BIT)) {
         vk_destroy_image(&o->im);
@@ -4871,7 +5154,7 @@ static u32 vk_eng_color_snapshot_rect(void* user, u32 surface, u32 w, u32 h)
             reused = 1;
             break;
         }
-    if (!reused && vk_create_image(&o->im, t->fmt, hw, hh,
+    if (!reused && vk_create_image_pooled(__LINE__, &o->im, t->fmt, hw, hh,
                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                    VK_IMAGE_ASPECT_COLOR_BIT)) {
         vk_destroy_image(&o->im);
@@ -4936,7 +5219,7 @@ static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
         snap = vk_eng_alloc();
         if (!snap) return 0;
         t = &s_eobj[snap];
-        if (vk_create_image(&t->im, VK_FORMAT_R32_SFLOAT, w, h,
+        if (vk_create_image_pooled(__LINE__, &t->im, VK_FORMAT_R32_SFLOAT, w, h,
                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                             VK_IMAGE_ASPECT_COLOR_BIT)) {
             vk_destroy_image(&t->im); memset(t, 0, sizeof *t); return 0;
@@ -9493,6 +9776,7 @@ void rsx_vulkan_backend_shutdown(void)
         vk_destroy_image(&s_vk.depth);
         vk_destroy_image(&s_vk.color);
         vk_destroy_image(&s_rs_hi);
+        vk_ip_drain();              /* VK_IMG_POOL: anything still kept (idle device) */
         vk_destroy_buffer(&s_vk.vertices);
         vk_destroy_buffer(&s_vk.readback);
         if (s_vk.fence) pvkDestroyFence(s_vk.device, s_vk.fence, NULL);
