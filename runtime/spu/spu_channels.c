@@ -2439,22 +2439,45 @@ static int      s_ovl_summary_n = -1;
 static uint64_t s_ovl_sig_bits[64];
 static uint64_t s_ovl_lift_pages[4];        /* 256 x 1 KB pages of LS */
 static inline unsigned ovl_ea_hash(uint32_t ea) { return (ea * 2654435761u) >> 20; }
+/* PS3_SPU_OVL_INDEX=1 (default 0 = the walk of every source; 2 = verify): which
+ * sources a GET can possibly match, as a 128-bit set of table indices -- the
+ * address sources whose EA hashes to the GET's bucket, the signature sources
+ * whose first word hashes to the bucket of the GET's first word (>= 512-byte
+ * GETs only), the fixed lifts covering any 1 KB LS page the GET writes. A
+ * source outside the set fails its own test in the walk (an address source
+ * needs that exact EA, a signature all 16 bytes, a fixed lift an overlap), so
+ * walking only the set, in ascending index order, finds the same source the
+ * full walk does. With ~100 sources the walk was over half of
+ * spu_overlay_note_get, itself 2.2% of all CPU walking the city (tablet). */
+#define OVL_IDX_BUCKETS 256u
+static uint64_t s_ovl_idx_ea[OVL_IDX_BUCKETS][2];
+static uint64_t s_ovl_idx_sig[OVL_IDX_BUCKETS][2];
+static uint64_t s_ovl_idx_page[256][2];
+static int s_ovl_index = -1;
 static void ovl_summary_rebuild(int n)
 {
     memset(s_ovl_ea_bits, 0, sizeof s_ovl_ea_bits);
     memset(s_ovl_sig_bits, 0, sizeof s_ovl_sig_bits);
     memset(s_ovl_lift_pages, 0, sizeof s_ovl_lift_pages);
+    memset(s_ovl_idx_ea, 0, sizeof s_ovl_idx_ea);
+    memset(s_ovl_idx_sig, 0, sizeof s_ovl_idx_sig);
+    memset(s_ovl_idx_page, 0, sizeof s_ovl_idx_page);
     uint32_t lo = 0xFFFFFFFFu, hi = 0;
     for (int i = 0; i < n; i++) {
         const spu_ovl_src* o = &s_ovl_src[i];
-        if (!o->has_sig) { unsigned h = ovl_ea_hash(o->src_ea); s_ovl_ea_bits[h >> 6] |= 1ull << (h & 63); }
-        else { uint32_t w; memcpy(&w, o->sig, 4); unsigned h = ovl_ea_hash(w); s_ovl_sig_bits[h >> 6] |= 1ull << (h & 63); }
+        const uint64_t ib = 1ull << (i & 63);
+        if (!o->has_sig) { unsigned h = ovl_ea_hash(o->src_ea); s_ovl_ea_bits[h >> 6] |= 1ull << (h & 63);
+                           s_ovl_idx_ea[h & (OVL_IDX_BUCKETS - 1u)][i >> 6] |= ib; }
+        else { uint32_t w; memcpy(&w, o->sig, 4); unsigned h = ovl_ea_hash(w); s_ovl_sig_bits[h >> 6] |= 1ull << (h & 63);
+               s_ovl_idx_sig[h & (OVL_IDX_BUCKETS - 1u)][i >> 6] |= ib; }
         if (o->lift_lsa) {
             if (o->lift_lsa < lo) lo = o->lift_lsa;
             if (o->lift_lsa + o->span > hi) hi = o->lift_lsa + o->span;
             if (o->span)
-                for (uint32_t pg = o->lift_lsa >> 10; pg <= ((o->lift_lsa + o->span - 1) >> 10) && pg < 256; pg++)
+                for (uint32_t pg = o->lift_lsa >> 10; pg <= ((o->lift_lsa + o->span - 1) >> 10) && pg < 256; pg++) {
                     s_ovl_lift_pages[pg >> 6] |= 1ull << (pg & 63);
+                    s_ovl_idx_page[pg][i >> 6] |= ib;
+                }
         }
     }
     s_ovl_lift_lo = lo; s_ovl_lift_hi = hi;
@@ -2480,6 +2503,49 @@ static inline int ovl_cannot_match(uint32_t ea, const uint8_t* ls, uint32_t lsa,
             if (s_ovl_lift_pages[pg >> 6] & (1ull << (pg & 63))) return 0;
     }
     return 1;
+}
+
+/* PS3_SPU_OVL_INDEX: the table indices a GET can match, ascending, into idx;
+ * returns how many. Call after ovl_cannot_match (which rebuilt the summary). */
+static int ovl_candidates(uint32_t ea, const uint8_t* ls, uint32_t lsa, uint32_t size, int n, uint8_t* idx)
+{
+    if (__builtin_expect(s_ovl_index < 0, 0)) {
+        const char* e = getenv("PS3_SPU_OVL_INDEX");
+        s_ovl_index = (e && e[0] == '1') ? 1 : (e && e[0] == '2') ? 2 : 0;
+    }
+    if (!s_ovl_index || n > SPU_OVL_SRC_MAX) {
+        for (int i = 0; i < n; i++) idx[i] = (uint8_t)i;
+        return n;
+    }
+    const unsigned he = ovl_ea_hash(ea) & (OVL_IDX_BUCKETS - 1u);
+    uint64_t m0 = s_ovl_idx_ea[he][0], m1 = s_ovl_idx_ea[he][1];
+    if (size >= 512) {
+        uint32_t w; memcpy(&w, ls, 4);
+        const unsigned hs = ovl_ea_hash(w) & (OVL_IDX_BUCKETS - 1u);
+        m0 |= s_ovl_idx_sig[hs][0]; m1 |= s_ovl_idx_sig[hs][1];
+    }
+    if (size && lsa < s_ovl_lift_hi && lsa + size > s_ovl_lift_lo)
+        for (uint32_t pg = lsa >> 10; pg <= ((lsa + size - 1) >> 10) && pg < 256; pg++) {
+            m0 |= s_ovl_idx_page[pg][0]; m1 |= s_ovl_idx_page[pg][1];
+        }
+    if (__builtin_expect(s_ovl_index == 2, 0)) {     /* verify: no source outside the set could match */
+        for (int i = 0; i < n; i++) {
+            if (((i < 64 ? m0 : m1) >> (i & 63)) & 1u) continue;
+            const spu_ovl_src* o = &s_ovl_src[i];
+            const int could = o->has_sig ? (size >= 512 && memcmp(ls, o->sig, 16) == 0) : (o->src_ea == ea);
+            const int lap = o->lift_lsa && o->span && lsa < o->lift_lsa + o->span && lsa + size > o->lift_lsa;
+            if (could || lap) {
+                static int c; if (PS3_LOG_FIRST(c, 16))
+                    fprintf(stderr, "[spu-ovl] INDEX MISS: source %d (ea 0x%08X sig %d lift 0x%05X+0x%X) left out for GET ea=0x%08X LS 0x%05X size=0x%X\n",
+                            i, o->src_ea, o->has_sig, o->lift_lsa, o->span, ea, lsa, size);
+            }
+        }
+        static int v; if (PS3_LOG_FIRST(v, 1)) fprintf(stderr, "[spu-ovl] index verify on (PS3_SPU_OVL_INDEX=2)\n");
+    }
+    int k = 0;
+    while (m0) { const int i = __builtin_ctzll(m0); m0 &= m0 - 1u; if (i < n) idx[k++] = (uint8_t)i; }
+    while (m1) { const int i = 64 + __builtin_ctzll(m1); m1 &= m1 - 1u; if (i < n) idx[k++] = (uint8_t)i; }
+    return k;
 }
 
 void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
@@ -2530,8 +2596,10 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
         }
     }
     if (ovl_cannot_match(ea, ls, lsa, size)) return;
-    for (int i = 0; i < s_ovl_src_count; i++) {
-        const spu_ovl_src* o = &s_ovl_src[i];
+    uint8_t cand[SPU_OVL_SRC_MAX];
+    const int ncand = ovl_candidates(ea, ls, lsa, size, s_ovl_src_count, cand);
+    for (int j = 0; j < ncand; j++) {
+        const spu_ovl_src* o = &s_ovl_src[cand[j]];
         int hit = o->has_sig ? (size >= 512 && memcmp(ls, o->sig, 16) == 0)
                              : (o->src_ea == ea);
         if (o->lift_lsa) {
