@@ -73,6 +73,7 @@ static int ll_seq_valid(ll_stripe* s, uint32_t q) { MemoryBarrier(); return (uin
 #else
 #include <stdatomic.h>
 #include <sched.h>
+#include <time.h>
 typedef struct { _Alignas(128) atomic_int v; atomic_uint seq; char pad[120]; } ll_stripe;
 static ll_stripe g_ll[SPU_LL_STRIPES];
 static inline void ll_pause(void)
@@ -83,14 +84,69 @@ static inline void ll_pause(void)
     __builtin_ia32_pause();
 #endif
 }
+/* PS3_LL_SPIN=<n> (default 4096): pause-hint spins on a held stripe before the
+ * waiter yields its core. PS3_LL_SEQ_SPIN=<n> (default 0 = never): the same for
+ * a seqlock reader waiting out a writer -- before this it only ever spun, so a
+ * reader whose writer was preempted burned its whole time slice. On a tablet
+ * with more busy threads than cores (6 SPUs + PPU main + RSX on 6 big cores)
+ * a stripe holder can be preempted mid-PUTLLC. Only when a waiter gives up the
+ * core changes; what any thread reads or writes does not.
+ * PS3_LL_STAT=1: every ~5 s, how many takes were contended, spins, yields. */
+static int s_ll_knobs_done;
+static unsigned s_ll_spin = 4096, s_ll_seq_spin = 0;
+static int s_ll_stat;
+static _Atomic unsigned long s_ll_n_take, s_ll_n_cont, s_ll_n_spin, s_ll_n_yield,
+                             s_ll_n_seqw, s_ll_n_seqspin, s_ll_n_seqyield;
+static __attribute__((noinline, cold)) void ll_knobs(void)
+{
+    const char* e = getenv("PS3_LL_SPIN");
+    if (e && atoi(e) > 0) s_ll_spin = (unsigned)atoi(e);
+    e = getenv("PS3_LL_SEQ_SPIN");
+    if (e && atoi(e) > 0) s_ll_seq_spin = (unsigned)atoi(e);
+    e = getenv("PS3_LL_STAT");
+    s_ll_stat = e && e[0] && e[0] != '0';
+    fprintf(stderr, "[spu-ll] spin=%u seq_spin=%u stat=%d\n", s_ll_spin, s_ll_seq_spin, s_ll_stat);
+    __atomic_store_n(&s_ll_knobs_done, 1, __ATOMIC_RELEASE);
+}
+static inline void ll_knobs_once(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&s_ll_knobs_done, __ATOMIC_ACQUIRE), 0)) ll_knobs();
+}
+static __attribute__((noinline, cold)) void ll_stat_report(void)
+{
+    static _Atomic unsigned long long s_last;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    const unsigned long long now = (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+    unsigned long long last = atomic_load_explicit(&s_last, memory_order_relaxed);
+    if (now - last < 5000000000ull ||
+        !atomic_compare_exchange_strong_explicit(&s_last, &last, now, memory_order_relaxed, memory_order_relaxed))
+        return;
+    fprintf(stderr, "[spu-ll] takes=%lu contended=%lu spins=%lu yields=%lu; seq waits=%lu spins=%lu yields=%lu\n",
+            atomic_load_explicit(&s_ll_n_take, memory_order_relaxed), atomic_load_explicit(&s_ll_n_cont, memory_order_relaxed),
+            atomic_load_explicit(&s_ll_n_spin, memory_order_relaxed), atomic_load_explicit(&s_ll_n_yield, memory_order_relaxed),
+            atomic_load_explicit(&s_ll_n_seqw, memory_order_relaxed), atomic_load_explicit(&s_ll_n_seqspin, memory_order_relaxed),
+            atomic_load_explicit(&s_ll_n_seqyield, memory_order_relaxed));
+}
 static void ll_take(ll_stripe* s)
 {
     unsigned spins = 0;
-    while (atomic_exchange_explicit(&s->v, 1, memory_order_acquire)) {
+    ll_knobs_once();
+    if (__builtin_expect(s_ll_stat, 0)) atomic_fetch_add_explicit(&s_ll_n_take, 1ul, memory_order_relaxed);
+    if (__builtin_expect(atomic_exchange_explicit(&s->v, 1, memory_order_acquire) != 0, 0)) {
+        const unsigned lim = s_ll_spin;
+        unsigned long total = 0, yields = 0;
         do {
-            ll_pause();
-            if (++spins >= 4096) { spins = 0; sched_yield(); }
-        } while (atomic_load_explicit(&s->v, memory_order_relaxed));
+            do {
+                ll_pause(); ++total;
+                if (++spins >= lim) { spins = 0; ++yields; sched_yield(); }
+            } while (atomic_load_explicit(&s->v, memory_order_relaxed));
+        } while (atomic_exchange_explicit(&s->v, 1, memory_order_acquire));
+        if (__builtin_expect(s_ll_stat, 0)) {
+            atomic_fetch_add_explicit(&s_ll_n_cont, 1ul, memory_order_relaxed);
+            atomic_fetch_add_explicit(&s_ll_n_spin, total, memory_order_relaxed);
+            atomic_fetch_add_explicit(&s_ll_n_yield, yields, memory_order_relaxed);
+            ll_stat_report();
+        }
     }
     /* Seqlock writer: odd while held, and the increment ordered before any
      * write the holder makes (Boehm's seqlock pattern). */
@@ -106,8 +162,23 @@ static void ll_drop(ll_stripe* s)
 }
 static uint32_t ll_seq_begin(ll_stripe* s)
 {
-    unsigned q;
-    while ((q = atomic_load_explicit(&s->seq, memory_order_acquire)) & 1u) ll_pause();
+    unsigned q = atomic_load_explicit(&s->seq, memory_order_acquire);
+    if (__builtin_expect(q & 1u, 0)) {
+        ll_knobs_once();
+        const unsigned lim = s_ll_seq_spin;
+        unsigned spins = 0;
+        unsigned long total = 0, yields = 0;
+        do {
+            ll_pause(); ++total;
+            if (lim && ++spins >= lim) { spins = 0; ++yields; sched_yield(); }
+        } while ((q = atomic_load_explicit(&s->seq, memory_order_acquire)) & 1u);
+        if (__builtin_expect(s_ll_stat, 0)) {
+            atomic_fetch_add_explicit(&s_ll_n_seqw, 1ul, memory_order_relaxed);
+            atomic_fetch_add_explicit(&s_ll_n_seqspin, total, memory_order_relaxed);
+            atomic_fetch_add_explicit(&s_ll_n_seqyield, yields, memory_order_relaxed);
+            ll_stat_report();
+        }
+    }
     return q;
 }
 static int ll_seq_valid(ll_stripe* s, uint32_t q)
