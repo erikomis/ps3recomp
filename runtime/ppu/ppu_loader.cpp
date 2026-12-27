@@ -2601,15 +2601,84 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
  * the guest had it (b<cond>lrl branches through LR; CTR must not change). */
 static PPU_THREAD_LOCAL uint32_t g_icall_target;
 static PPU_THREAD_LOCAL int      g_icall_target_set;
-extern "C" void ps3_indirect_call(ppu_context* ctx);
+static void ps3_indirect_call_slow(ppu_context* ctx);
+
+/* Fast path for indirect calls (bctr/bctrl, vtables, callbacks). The full
+ * dispatcher below carries a dozen env-gated diagnostics: each one is an
+ * acquire load per call, the function keeps a ~3 KB frame for its log
+ * buffers, and with libmain.so dlopened on Android every thread-local it
+ * touches is a tlsdesc resolver call (about seven per dispatch). A walking
+ * profile put the dispatcher plus the resolver at ~4% of the main PPU
+ * thread. With none of those knobs set, a resolvable target needs only the
+ * lookup, the depth cap and the trampoline drain, so do just that here and
+ * fall through to the full path for everything else (target 0, unknown
+ * target, any diagnostic knob). Behaviour is unchanged: the skipped blocks
+ * are all no-ops while their knobs are unset. Opt-in: PS3_ICALL_FAST=1. */
+static PPU_THREAD_LOCAL int g_icall_depth = 0;
+static int g_icall_mode = -1;            /* -1 unknown, 0 fast, 1 full path (a diagnostic knob), 2 full path (not asked for) */
+static int icall_mode_init(void)
+{
+    const char* f = getenv("PS3_ICALL_FAST");
+    if (!f || !f[0] || f[0] == '0') return 2;   /* not asked for: the full path, silently */
+    static const char* const knobs[] = {
+        "PPU_CSCHECK", "PS3_ICALL_GATE", "PS3_ICALL_TRACE", "BCTRL_RING",
+        "PS3_BREADCRUMB", "PPU_TOCWATCH", "PS3_CALLTRACE", "PS3_CALLTRACE_LR",
+        "PS3_CALLTRACE_R5", "PS3_CALLTRACE_TO", "PS3_CALLTRACE_FROM",
+        "FLOW_FORCE_RTCFG", "SPURS_TRACE", "PS3_PRX_CALLTRACE", "PPU_TOCFIX",
+        "PPU_RETWATCH" };
+    for (const char* k : knobs) if (getenv(k)) return 1;
+    return 0;
+}
+static inline ppu_fn icall_fast_fn(uint32_t addr)
+{
+    int m = __atomic_load_n(&g_icall_mode, __ATOMIC_RELAXED);
+    if (__builtin_expect(m < 0, 0)) {
+        m = icall_mode_init();
+        __atomic_store_n(&g_icall_mode, m, __ATOMIC_RELAXED);
+        if (m == 1) fprintf(stderr, "[ppu] indirect-call fast path off (diagnostic knob set)\n");
+    }
+    return (m == 0 && addr) ? ppu_lookup(addr) : nullptr;
+}
+#ifdef PPU_TRAMP
+#  define ICALL_TRAMP(c) PPU_TRAMP(c)
+#else
+#  define ICALL_TRAMP(c) g_trampoline_fn
+#endif
+static inline void icall_run(ppu_context* ctx, ppu_fn fn, uint32_t addr)
+{
+    g_active_ctx = ctx;
+    if (__builtin_expect(g_icall_depth > 4000, 0)) {
+        static int warned = 0;
+        if (PS3_LOG_FIRST(warned, 8))
+            fprintf(stderr, "[ppu] recursion cap @0x%08X depth=%d -- skipping\n", addr, g_icall_depth);
+        return;
+    }
+    g_icall_depth++;
+    fn(ctx);
+    while (ICALL_TRAMP(ctx)) {
+        void (*tf)(void*) = ICALL_TRAMP(ctx);
+        ICALL_TRAMP(ctx) = 0;
+        tf(ctx);
+    }
+    g_icall_depth--;
+}
+
 extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target)
 {
+    if (ppu_fn fn = icall_fast_fn(target)) { icall_run(ctx, fn, target); return; }
     g_icall_target = target;
     g_icall_target_set = 1;
-    ps3_indirect_call(ctx);
+    ps3_indirect_call_slow(ctx);
 }
 
 extern "C" void ps3_indirect_call(ppu_context* ctx)
+{
+    const uint32_t addr = (uint32_t)ctx->ctr;
+    if (ppu_fn fn = icall_fast_fn(addr)) { icall_run(ctx, fn, addr); return; }
+    ps3_indirect_call_slow(ctx);
+}
+
+static void ps3_indirect_call_slow(ppu_context* ctx)
 {
     static std::atomic<int> on = -1;
     if (on < 0) on = getenv("PPU_CSCHECK") ? 1 : 0;
@@ -2911,7 +2980,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
         /* Recursion-depth guard: a malformed/cyclic jump table (or a tail-call
          * chain that never converges) can dispatch recursively without bound
          * and blow the host stack. Cap the depth, log once, then unwind. */
-        static thread_local int s_depth = 0;
+        int& s_depth = g_icall_depth;   /* shared with the fast path */
         if (s_depth > 4000) {
             static int warned = 0;
             if (PS3_LOG_FIRST(warned, 8))
