@@ -1920,6 +1920,11 @@ class Emit:
             jump(t[1])
         elif k == "if":
             cv = cnd(t[1], t[2])
+            g = self.img.guard.get(t[4] - 4)
+            if g:                                           # --insn-guard: the branch is not taken while the predicate says so
+                gv = self.tmp()
+                self.out("const int %s = %s && !%s(ctx);   /* --insn-guard */" % (gv, cv, g))
+                cv = gv
             self.locals_out(b.succ)
             if t[3] == nxt:
                 self.out("if (!%s) goto L_%05X;" % (cv, t[4]))
@@ -1996,6 +2001,13 @@ def main():
     ap.add_argument("--skip-at", default="",
                     help="leave to the lifted code every function that runs the instruction at one of these addresses "
                          "(an instruction the port changes in the lifted code, e.g. with spu_lifter.py --insn-guard)")
+    ap.add_argument("--insn-guard", default="",
+                    help="ADDR=SYMBOL,...: the conditional branch at ADDR is not taken while `int SYMBOL(spu_context*)` "
+                         "returns 1, as spu_lifter.py --insn-guard has it (the predicate must not depend on registers: "
+                         "they are in locals here). Takes the function out of --skip-at's reach for that address")
+    ap.add_argument("--not-entries", default="",
+                    help="function starts of the detector that are none (its jump-table guess reads code as a table): "
+                         "not entered through pointers, so the function they lie in is compiled in one piece")
     ap.add_argument("--all-calls", action="store_true",
                     help="start from every call target in the image, and from the branches that leave the "
                          "entry function, not only from the entry: a crt0 that stops and then jumps to main "
@@ -2013,11 +2025,20 @@ def main():
         sys.stdout = sys.stderr = dn
         try:
             img = Image(a.elf, prefix, extra)
+            img.guard = {}
+            for item in (x.strip() for x in a.insn_guard.split(",")):
+                if item:
+                    ga, _, gs = item.partition("=")
+                    img.guard[int(ga, 16)] = gs.strip()
             buf = open(a.elf, "rb").read()
             entry = int.from_bytes(buf[0x18:0x1C], "big")
         finally:
             sys.stdout, sys.stderr = so, se
     roots = [entry] + [x for x in extra if x in img.ins]
+    not_entries = set(xs(a.not_entries))
+    for ga in img.guard:
+        if ga not in img.ins or img.ins[ga].mnemonic not in COND:
+            ap.error("--insn-guard 0x%X: no conditional branch there" % ga)
     if a.all_calls:
         roots += sorted({btarget(i) for i in img.ins.values()
                          if i.mnemonic in ("brsl", "brasl") and btarget(i) != i.addr + 4 and btarget(i) in img.ins})
@@ -2025,7 +2046,7 @@ def main():
         # resumes, computed jumps): entered as through a pointer
         direct = {btarget(i) for i in img.ins.values() if i.mnemonic in COND | {"br", "bra", "brsl", "brasl"}}
         for st in sorted(img.starts):
-            if st not in direct and st in img.ins and st not in extra:
+            if st not in direct and st in img.ins and st not in extra and st not in not_entries:
                 extra.append(st)
                 roots.append(st)
         # the entry function's jumps out of itself (to main): reached as through a pointer
@@ -2047,7 +2068,7 @@ def main():
         img.ro_used = set()
         prog = Program(img, roots, set(extra), a.abi)
         emit = set(prog.funcs)
-        skip = set(xs(a.skip_at))
+        skip = set(xs(a.skip_at)) - set(img.guard)
         if skip:
             def covers(f):
                 for st in f.blocks:
@@ -2086,6 +2107,8 @@ def main():
         out.append("void %sspu_func_%08X(spu_context* ctx);" % (prefix, e))
     for e in sorted(emit):
         out.append("static uint32_t %sregion_%05X(spu_context* ctx, uint8_t* ls, uint32_t csr);" % (prefix, e))
+    for g in sorted(set(img.guard.values())):
+        out.append("int %s(spu_context* ctx);   /* --insn-guard: 1 = the branch is not taken */" % g)
     out.append("")
     for b in bodies:
         out += b
