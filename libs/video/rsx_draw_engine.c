@@ -469,7 +469,7 @@ static const u8* eng_guest_ptr(void* user, u32 location, u32 offset,
     return vm_base + ea;
 }
 
-static u64 eng_fnv1a(const void* data, u32 n, u64 hash)
+static inline u64 eng_fnv1a(const void* data, u32 n, u64 hash)
 {
     const u8* p = (const u8*)data;
     for (u32 i = 0; i < n; i++) { hash ^= p[i]; hash *= 1099511628211ull; }
@@ -2133,7 +2133,7 @@ static eng_fp_memo s_fp_memo[ENG_PROG_MEMO];
 static u32 s_memo_clock;
 static u64 ds_memo_hit[2], ds_memo_miss[2];     /* drawstats: vp, fp */
 
-static u64 eng_fnv1a(const void* data, u32 n, u64 hash);
+static inline u64 eng_fnv1a(const void* data, u32 n, u64 hash);
 
 static u32 eng_memo_victim_vp(void)
 {

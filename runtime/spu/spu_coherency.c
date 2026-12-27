@@ -95,7 +95,11 @@ static inline void ll_pause(void)
  * core changes; what any thread reads or writes does not.
  * PS3_LL_STAT=1: every ~5 s, how many takes were contended, spins, yields. */
 static int s_ll_knobs_done;
+#ifdef __ANDROID__
+static unsigned s_ll_spin = 256, s_ll_seq_spin = 0;
+#else
 static unsigned s_ll_spin = 4096, s_ll_seq_spin = 0;
+#endif
 static int s_ll_stat;
 static _Atomic unsigned long s_ll_n_take, s_ll_n_cont, s_ll_n_spin, s_ll_n_yield,
                              s_ll_n_seqw, s_ll_n_seqspin, s_ll_n_seqyield;

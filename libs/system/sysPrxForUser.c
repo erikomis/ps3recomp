@@ -385,7 +385,7 @@ static s32 lwmutex_register_locked(sys_lwmutex_t_hle* lwmutex,
 #endif
 
             memset(lwmutex, 0, sizeof(*lwmutex));
-            lwmutex->sleep_queue = slot + 1; /* 1-based ID */
+            __atomic_store_n(&lwmutex->sleep_queue, slot + 1, __ATOMIC_RELEASE); /* 1-based ID */
             s_lwmutex_next = (slot + 1) % MAX_LWMUTEX;
             return CELL_OK;
         }
@@ -447,8 +447,12 @@ s32 sys_lwmutex_create(sys_lwmutex_t_hle* lwmutex, const sys_lwmutex_attribute_t
 /* Match the existing game runtime's static-initializer support. Such a
  * mutex has flags in attribute but has never called the create import.
  * Serialize the first use so competing threads share one host mutex. */
-static s32 lwmutex_ensure_registered(sys_lwmutex_t_hle* lwmutex)
+static inline s32 lwmutex_ensure_registered(sys_lwmutex_t_hle* lwmutex)
 {
+    /* Fast path: avoid acquiring the global slot_lock() on every single
+     * sys_lwmutex_lock / trylock once the mutex is registered (99.999%+). */
+    if (__builtin_expect(__atomic_load_n(&lwmutex->sleep_queue, __ATOMIC_ACQUIRE) != 0, 1))
+        return CELL_OK;
     slot_lock();
     s32 rc = CELL_OK;
     if (!lwmutex->sleep_queue) {
