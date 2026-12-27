@@ -12,6 +12,7 @@
  * embed one), in a small lazily-populated registry.
  */
 
+#define SPU_CH_NO_INLINE   /* spu_helpers.h: this file defines spu_wrch/spu_rdch */
 #include "spu_dma.h"
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include "../memory/guest_mem_atomic.h"
@@ -246,6 +247,7 @@ static SPU_TLS int     s_spu_halt_armed = 0;
  * any architectural registers, local store, or pending guest work. */
 void spu_restart_dispatch(spu_context* ctx)
 {
+    ctx->mfc_fence_ok = 0;   /* PS3_SPURT bit 0 */
     g_spu_trampoline_fn = 0;
     if (s_spu_halt_armed) SPU_LONGJMP(s_spu_halt_env, 2);
     fprintf(stderr, "[spu] non-local return outside execution driver at 0x%05X\n", ctx->pc);
@@ -278,6 +280,7 @@ int (*g_spu_put_order_hook)(uint32_t ea, uint32_t size, const uint8_t* src,
 
 void spu_halt(spu_context* ctx)
 {
+    ctx->mfc_fence_ok = 0;   /* PS3_SPURT bit 0 */
     /* T-0001 (2026-10-08): a halt with an interrupt register save still
      * armed strands the stale snapshot -- in the persistent LLE thread it
      * survives to false-fire on a later dispatch. Log it. */
@@ -348,6 +351,7 @@ void spu_stop_exit_check(spu_context* ctx)
 
 void spu_stop(spu_context* ctx)
 {
+    ctx->mfc_fence_ok = 0;   /* PS3_SPURT bit 0 */
     /* A lifted `stop` sets status and RETURNS to its caller -- for a SPURS
      * policy this is stop-and-signal: it returns up into the kernel/policy
      * service loop, which continues (i.e. the SPU "resumes" past the stop). That
@@ -374,6 +378,7 @@ void spu_stop(spu_context* ctx)
 int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
 {
     int halted = 0;
+    ctx->mfc_fence_ok = 0;   /* PS3_SPURT bit 0 */
     /* Job-args probe: image-1 (the WWS job binary) entries arrive at the crt
      * with r3/r4 zeroed in SOME runs while the jm2 runner sets them -- count
      * and stamp every image-1 run here to find the argless caller. */
@@ -506,6 +511,67 @@ static void spu_dma_lean_init(void)
     if (__atomic_exchange_n(&once, 1, __ATOMIC_ACQ_REL)) return;
     ps3_toggle_watch(PS3T_SPU_DMA_LEAN, spu_dma_lean_set);
 }
+
+/* PS3_SPURT / PS3_SPURT_AB (spu_context.h). Read once, by the first
+ * out-of-line spu_wrch: the Android launcher sets the environment from
+ * env.txt after the library's constructors ran. With an A/B mask and
+ * PS3RECOMP_AB_PERIOD set, a thread re-evaluates the phase every 20 ms; the
+ * switches are plain words read on the hot paths. */
+volatile unsigned g_spurt_on = 0;
+static unsigned s_spurt_base, s_spurt_ab;
+static int s_ovl_index;   /* defined below (PS3_SPU_OVL_INDEX) */
+static void spurt_apply(int on)
+{
+    __atomic_store_n(&g_spurt_on, (s_spurt_base & ~s_spurt_ab) | (on ? (s_spurt_ab & 39u) : 0u), __ATOMIC_RELAXED);
+#if defined(__aarch64__)
+    if (s_spurt_ab & SPURT_GMWIDE) __atomic_store_n(&gm_wide_state, on ? 1 : 0, __ATOMIC_RELAXED);
+#endif
+    if (s_spurt_ab & SPURT_OVLIDX) __atomic_store_n(&s_ovl_index, on ? 1 : 0, __ATOMIC_RELAXED);
+}
+#ifndef _WIN32
+static void* spurt_ab_thread(void* u)
+{
+    (void)u;
+    /* Each finished half is logged with the process CPU time it took: the
+     * heat side of the A/B ("[spurt] ab=1 cpu=512% ..."). */
+    int last = -1; double c0 = 0, w0 = 0;
+    for (;;) {
+        const int on = rsx_ab_on();
+        if (on != last) {
+            struct timespec tc, tw; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &tc); clock_gettime(CLOCK_MONOTONIC, &tw);
+            const double c = (double)tc.tv_sec + (double)tc.tv_nsec * 1e-9, w = (double)tw.tv_sec + (double)tw.tv_nsec * 1e-9;
+            if (last >= 0 && w > w0)
+                fprintf(stderr, "[spurt] ab=%d cpu=%.1f%% (%.2f s of CPU in %.2f s)\n", last, 100.0 * (c - c0) / (w - w0), c - c0, w - w0);
+            last = on; c0 = c; w0 = w;
+            spurt_apply(on);
+        }
+        struct timespec ts = { 0, 20000000 }; nanosleep(&ts, 0);
+    }
+    return 0;
+}
+#endif
+static __attribute__((noinline, cold)) void spurt_init(void)
+{
+    static int once;
+    if (__atomic_exchange_n(&once, 1, __ATOMIC_ACQ_REL)) return;
+    const char* e = getenv("PS3_SPURT");
+    unsigned base = e && *e ? (unsigned)strtoul(e, 0, 0) & 39u : 0u;   /* off unless set (the Android port sets 39) */
+    /* The inline latches and direct entries bypass the per-channel diagnostics of spu_wrch/spu_rdch. */
+    if (getenv("SPU_CHHIST") || getenv("SPU_POLLTRACE")) base &= ~(SPURT_INLINE | SPURT_DIRECT);
+    if (!(base & SPURT_FENCE)) base &= ~SPURT_DIRECT;      /* the direct command entry is the lean one */
+    e = getenv("PS3_SPURT_AB");
+    unsigned ab = e && *e ? (unsigned)strtoul(e, 0, 0) & 63u : 0u;
+    if (ab & SPURT_FENCE) ab |= (base & SPURT_DIRECT);     /* ...so the two flip together */
+    if (rsx_ab_period() <= 0.0) ab = 0;
+    s_spurt_base = base; s_spurt_ab = ab;
+    if (ab & SPURT_OVLIDX) (void)getenv("PS3_SPU_OVL_INDEX");
+    fprintf(stderr, "[spurt] PS3_SPURT=0x%X (1 fence, 2 inline latches, 4 overlay have-first, 32 direct entries), in-run A/B mask 0x%X\n", base, ab);
+    spurt_apply(1);
+#ifndef _WIN32
+    if (ab) { pthread_t t; if (pthread_create(&t, 0, spurt_ab_thread, 0) == 0) pthread_detach(t); }
+#endif
+}
+static int s_spurt_ready;
 
 static __attribute__((noinline)) mfc_engine* mfc_for_slow(spu_context* ctx);
 
@@ -1289,9 +1355,94 @@ static int channel_is_mfc(uint32_t ch)
 /* ===========================================================================
  * Channel write
  * ===========================================================================*/
+/* PS3_SPURT bit 0: an MFC command with one full fence where there were four.
+ *
+ * Before: spu_mfc_atomic fenced, classified the command and fenced again;
+ * mfc_submit then fenced, ran the transfer and fenced. For a plain GET/PUT
+ * the first three fences stand back to back with nothing but the
+ * classification (registers) and mfc_for (this context's own slot) between
+ * them: one fence does what three did. That leaves fence / command / fence.
+ *
+ * The leading fence orders whatever this thread did since the previous
+ * command against this one. When the previous command's trailing fence was
+ * the last thing this thread did to shared memory -- since then it ran only
+ * straight-line lifted code on its own registers and local store and latched
+ * MFC parameters in its own context -- there is nothing between the two
+ * fences for the second to order, and it is skipped. ctx->mfc_fence_ok says
+ * so: set after a command's trailing fence, cleared by every other runtime
+ * entry (spu_wrch for a channel that is not a plain latch, spu_rdch likewise,
+ * spu_rchcnt, every trampoline hop of SPU_DRAIN/spu_drain_call,
+ * spu_indirect_branch, stop, halt, the interpreter). A context whose local
+ * store is guest-visible (a raw SPU) never skips. A context cannot change
+ * host thread between two commands without passing one of those.
+ *
+ * The trailing fence stays a full one (DMB ISH) for every command: after a
+ * PUT it is what orders the stores before a later load, and on the Cortex-A720
+ * cores the SPU workers run on DMB ISHLD costs the same 10 ns (ubench in
+ * inf2_work/spurt), so a weaker one after a GET would buy nothing.
+ * Fence analysis for x86 in ThiagoFraga761/infamous2-pc (MIT); this is the
+ * AArch64 one. */
+#ifdef SPURT_TEST   /* tests/test_spurt.c: leading fences run and skipped */
+static unsigned long s_spurt_lead_run, s_spurt_lead_skip;
+#define SPURT_COUNT(x) ((void)__atomic_add_fetch(&(x), 1ul, __ATOMIC_RELAXED))
+#else
+#define SPURT_COUNT(x) ((void)0)
+#endif
+static __attribute__((noinline)) void spu_wrch_mfc_cmd_lean(spu_context* ctx, uint32_t v, int fence_ok)
+{
+    if (!(fence_ok && ctx->ls == ctx->ls_store)) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        SPURT_COUNT(s_spurt_lead_run);
+    } else SPURT_COUNT(s_spurt_lead_skip);
+    if (v == MFC_GETLLAR_CMD || v == MFC_PUTLLC_CMD || v == MFC_PUTLLUC_CMD || v == MFC_PUTQLLUC_CMD) {
+        (void)spu_mfc_atomic_body(ctx, v);              /* 1 for each of these */
+    } else {
+        ctx->llar_poll_n = 0;
+        mfc_engine* e = 0;
+        if (__builtin_expect(g_spu_dma_lean, 1) && ctx->mfc_hint) {
+            spu_mfc_slot* hs = &s_mfc_slots[ctx->mfc_hint - 1];
+            if (__atomic_load_n(&hs->ctx, __ATOMIC_ACQUIRE) == ctx) e = &hs->mfc;
+        }
+        if (__builtin_expect(!e, 0)) {                  /* the scan, or the claim under its lock: fence as before */
+            e = mfc_for_slow(ctx);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
+        mfc_submit_body(e, ctx, v);
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* the command's trailing fence */
+    ctx->mfc_fence_ok = 1;
+}
+
+/* PS3_SPURT bit 5 (SPURT_DIRECT): MFC_Cmd without spu_wrch's frame, its
+ * diagnostic gate and its channel switch. Same as spu_wrch(MFC_Cmd) with
+ * SPURT_FENCE on: the flag is taken and cleared, then the lean command. */
+void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
+void spu_wrch_mfc_cmd(spu_context* ctx, uint32_t v)
+{
+    const int fence_ok = (int)ctx->mfc_fence_ok;
+    ctx->mfc_fence_ok = 0;
+    spu_wrch_mfc_cmd_lean(ctx, v, fence_ok);
+}
+/* ...and MFC_WrTagUpdate: the status latch of mfc_channel_write and the
+ * tag-event producer of spu_wrch. A DMA diagnostic takes the function. */
+void spu_wrch_tag_update(spu_context* ctx, uint32_t v)
+{
+    if (__builtin_expect(mfc_diag_any(), 0)) { spu_wrch(ctx, MFC_WrTagUpdate, spu_make_preferred_u32(v)); return; }
+    ctx->mfc_tag_status = mfc_tag_wait(mfc_for(ctx), ctx->mfc_tag_mask, v);
+    if (v != 0 && (ctx->event_mask & 0x1u)) {
+        ctx->mfc_fence_ok = 0;
+        spu_ev_raise(ctx, 0x1u);
+        spu_ch_wake(ctx);
+    }
+}
+
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
 {
     spu_dma_lean_init();
+    if (__builtin_expect(!s_spurt_ready, 0)) { spurt_init(); s_spurt_ready = 1; }
+    /* PS3_SPURT bit 0: anything but a plain latch ends the fenced stretch. */
+    const int fence_ok = (int)ctx->mfc_fence_ok;
+    ctx->mfc_fence_ok = 0;
     /* SPU_CHHIST=1: which channels a job actually touches, and how often. A
      * worker that never issues an MFC command is either not being handed its
      * work descriptor or is waiting on a channel we never satisfy; the channel
@@ -1306,6 +1457,10 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
     uint32_t v = value._u32[0];  /* channel writes use the preferred slot */
 
     if (channel_is_mfc(channel)) {
+        if (channel == MFC_Cmd && (g_spurt_on & SPURT_FENCE)) {
+            spu_wrch_mfc_cmd_lean(ctx, v, fence_ok);
+            return;
+        }
         /* Atomic line ops (GETLLAR/PUTLLC/...) need real reservation semantics,
          * not the plain GET/PUT the DMA engine would do. */
         if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v))
@@ -1326,6 +1481,10 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
         if (channel == MFC_WrTagUpdate && v != 0 && (ctx->event_mask & 0x1u)) {
             spu_ev_raise(ctx, 0x1u);
             spu_ch_wake(ctx);
+        } else if (channel != MFC_Cmd && channel != MFC_WrListStallAck && channel != MFC_WrMSSyncReq) {
+            /* A latch of this context's own fields (LSA, EAH, EAL, Size,
+             * TagID, WrTagMask, WrTagUpdate without an event): still fenced. */
+            ctx->mfc_fence_ok = (uint32_t)fence_ok;
         }
         return;
     }
@@ -1672,9 +1831,15 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
             (unsigned long long)s_c[8],(unsigned long long)s_c[9]); } }
 
     if (channel_is_mfc(channel)) {
+        /* PS3_SPURT bit 0: a read of the context's own tag or atomic status
+         * keeps the fenced stretch (spu_wrch_mfc_cmd_lean); every other
+         * channel read ends it. */
+        if (channel != MFC_RdTagStat && channel != MFC_RdTagMask && channel != MFC_RdAtomicStat)
+            ctx->mfc_fence_ok = 0;
         v = mfc_channel_read(mfc_for(ctx), ctx, channel);
         return spu_make_preferred_u32(v);
     }
+    ctx->mfc_fence_ok = 0;
 
     switch (channel) {
     case SPU_RdInMbox:
@@ -1731,6 +1896,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
  * ===========================================================================*/
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
 {
+    ctx->mfc_fence_ok = 0;   /* PS3_SPURT bit 0 */
     /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
      * with the pc each SPU is sitting at.
      *
@@ -2489,7 +2655,7 @@ static inline unsigned ovl_ea_hash(uint32_t ea) { return (ea * 2654435761u) >> 2
 static uint64_t s_ovl_idx_ea[OVL_IDX_BUCKETS][2];
 static uint64_t s_ovl_idx_sig[OVL_IDX_BUCKETS][2];
 static uint64_t s_ovl_idx_page[256][2];
-static int s_ovl_index = -1;
+static int s_ovl_index = -1;   /* PS3_SPURT_AB bit 16 rewrites it with the A/B phase (spurt_apply) */
 static void ovl_summary_rebuild(int n)
 {
     memset(s_ovl_ea_bits, 0, sizeof s_ovl_ea_bits);
@@ -2642,6 +2808,19 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
             /* Fixed-address lift: resident when its own bytes land at its address. */
             const uint32_t lo = lsa > o->lift_lsa ? lsa : o->lift_lsa;
             const uint32_t hi = (lsa + size) < (o->lift_lsa + o->span) ? (lsa + size) : (o->lift_lsa + o->span);
+            /* PS3_SPURT bit 2: a lift that is already resident at its address
+             * is passed over whatever the compare says (the `have` test
+             * below), so ask that first and spare the compare of up to 16 KB
+             * a job's code reload costs. (As in ThiagoFraga761/infamous2-pc,
+             * MIT: "a fixed-address lift already resident is skipped before
+             * its bytes are compared".) */
+            if (g_spurt_on & SPURT_OVLHAVE) {
+                int have0 = 0;
+                for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot)
+                    if (ctx->resident_code[slot].image_id == o->image_id &&
+                        ctx->resident_code[slot].lsa == o->lift_lsa) have0 = 1;
+                if (have0) continue;
+            }
             hit = lo < hi && (hi - lo >= 128 || hi - lo == size) &&
                   gm_equal(vm_base + o->src_ea + (lo - o->lift_lsa), ls + (lo - lsa), hi - lo);
             if (hit) {   /* zeros match any cleared buffer: demand real content */
@@ -2894,6 +3073,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
  * branch, 0 on an unknown opcode (caller falls through to BRANCH-TO-0). */
 static int spu_smc_microstep(spu_context* ctx)
 {
+    ctx->mfc_fence_ok = 0;   /* PS3_SPURT bit 0 */
     uint32_t pc = ctx->pc & SPU_LS_MASK & ~3u;
     { static _Atomic int s_dbg = -1; if (s_dbg < 0) { const char* e = getenv("SPU_MICRO_DBG"); s_dbg = e ? atoi(e) : 0; }
       if (s_dbg > 0 && pc >= 0x4000 && pc < 0x3F000) { s_dbg--;
@@ -3931,6 +4111,7 @@ static __attribute__((noinline, cold)) int spu_ibcache_init(void)
 
 void spu_indirect_branch(spu_context* ctx)
 {
+    ctx->mfc_fence_ok = 0;   /* PS3_SPURT bit 0 */
     const uint32_t pc = ctx->pc & SPU_LS_MASK;
     if (__atomic_load_n(&ctx->stop_request, __ATOMIC_RELAXED) || ctx->irq_saved ||
         pc == SPURS_TASKSET_PM_SYSCALL_LS || pc == 0xA00u ||

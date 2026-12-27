@@ -2242,4 +2242,61 @@ static inline u128 spu_fsmh(u128 a) { return spu_fsmh_ref(a); }
 static inline u128 spu_fsmb(u128 a) { return spu_fsmb_ref(a); }
 #endif
 
+/* PS3_SPURT bit 1 (SPURT_INLINE), for translation units built with
+ * -DSPU_CH_INLINE (the lifted spu_recomp.c files): the channel accesses that
+ * only latch or return a field of the context are done in place. A DMA is
+ * five to eight channel accesses and each was a call that spilled every live
+ * register local; MFC_Cmd and MFC_WrTagUpdate still call. Same stores and
+ * values as spu_wrch/spu_rdch (mfc_channel_write/read in spu_dma.h). The
+ * function is called when the switch is off, before the runtime has read its
+ * environment (g_spurt_on is 0 until then), with a channel diagnostic on
+ * (SPU_CHHIST, SPU_POLLTRACE clear the bit), for a context told to stop, and
+ * for every other channel. Idea: spu_wrch_fast in ThiagoFraga761/infamous2-pc
+ * (MIT), written anew for this fork.
+ * A unit that declares or defines spu_wrch/spu_rdch after this header defines
+ * SPU_CH_NO_INLINE first. */
+#if defined(SPU_CH_INLINE) && !defined(SPU_CH_NO_INLINE)
+#ifdef __cplusplus
+extern "C" {
+#endif
+void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
+u128 spu_rdch(spu_context* ctx, uint32_t channel);
+#ifdef __cplusplus
+}
+#endif
+static inline __attribute__((always_inline)) void spu_wrch_inl(spu_context* ctx, uint32_t channel, u128 value)
+{
+    if (__builtin_constant_p(channel) && (g_spurt_on & SPURT_INLINE)) {
+        const uint32_t v = value._u32[0];
+        switch (channel) {
+        case MFC_LSA:       ctx->mfc_lsa = v; return;
+        case MFC_EAH:       ctx->mfc_eah = v; return;
+        case MFC_EAL:       ctx->mfc_eal = v; return;
+        case MFC_Size:      ctx->mfc_size = v; return;
+        case MFC_TagID:     ctx->mfc_tag = v & 0x1F; return;
+        case MFC_WrTagMask: ctx->mfc_tag_mask = v; return;
+        case MFC_Cmd:         if (g_spurt_on & SPURT_DIRECT) { spu_wrch_mfc_cmd(ctx, v); return; } break;
+        case MFC_WrTagUpdate: if (g_spurt_on & SPURT_DIRECT) { spu_wrch_tag_update(ctx, v); return; } break;
+        default: break;
+        }
+    }
+    spu_wrch(ctx, channel, value);
+}
+static inline __attribute__((always_inline)) u128 spu_rdch_inl(spu_context* ctx, uint32_t channel)
+{
+    if (__builtin_constant_p(channel) && (g_spurt_on & SPURT_INLINE) &&
+        !__builtin_expect(__atomic_load_n(&ctx->stop_request, __ATOMIC_RELAXED), 0)) {
+        switch (channel) {
+        case MFC_RdTagStat:    return spu_make_preferred_u32(ctx->mfc_tag_status);
+        case MFC_RdTagMask:    return spu_make_preferred_u32(ctx->mfc_tag_mask);
+        case MFC_RdAtomicStat: return spu_make_preferred_u32(ctx->atomic_stat);
+        default: break;
+        }
+    }
+    return spu_rdch(ctx, channel);
+}
+#define spu_wrch(c, ch, v) spu_wrch_inl((c), (ch), (v))
+#define spu_rdch(c, ch)    spu_rdch_inl((c), (ch))
+#endif
+
 #endif /* SPU_HELPERS_H */

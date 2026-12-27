@@ -574,6 +574,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
             }
             void (*fn)(spu_context*) = g_spu_trampoline_fn;
             g_spu_trampoline_fn = 0;
+            ctx->mfc_fence_ok = 0;   /* PS3_SPURT: a hop is not straight-line code */
             ctx->drain_ret_pc = return_pc & SPU_LS_MASK;   /* re-set: a nested drain changed it */
             if (g_yz_lockstep_on) yz_lockstep_tick(ctx);   /* 0 = off: skip the call per step */
             /* spu_task_launch_check's no-diagnostics path, inline: the call on

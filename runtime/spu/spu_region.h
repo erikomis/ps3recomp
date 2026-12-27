@@ -38,6 +38,9 @@
 #define SPU_REGION_H
 
 #include "spu_context.h"
+#ifndef SPU_CH_NO_INLINE
+#define SPU_CH_NO_INLINE   /* declares spu_wrch/spu_rdch below; its latches are inline already */
+#endif
 #include "spu_helpers.h"
 
 #if defined(__AVX2__) && defined(__FMA__) && defined(__x86_64__) && !defined(SPU_SCALAR_HELPERS) && !defined(PS3RECOMP_NO_SPU_REGIONS)
@@ -326,6 +329,19 @@ SPR_COLD void spr_drain(spu_context* ctx, uint32_t csr, uint32_t ret) {
 }
 void spu_indirect_branch(spu_context* ctx);
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
+/* PS3_SPURT bit 5 (SPURT_DIRECT): the regions' MFC_Cmd and MFC_WrTagUpdate
+ * writes (their other MFC channels are stores already) enter the runtime
+ * directly. SPR_WRCH_CALL: always the function, for tests that have their own. */
+#ifndef SPR_WRCH_CALL
+SPR_I void spr_wrch_direct(spu_context* ctx, uint32_t channel, u128 value) {
+    if (__builtin_constant_p(channel) && (g_spurt_on & SPURT_DIRECT)) {
+        if (channel == MFC_Cmd) { spu_wrch_mfc_cmd(ctx, value._u32[0]); return; }
+        if (channel == MFC_WrTagUpdate) { spu_wrch_tag_update(ctx, value._u32[0]); return; }
+    }
+    spu_wrch(ctx, channel, value);
+}
+#define spu_wrch(c, ch, v) spr_wrch_direct((c), (ch), (v))
+#endif
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel);
 void spu_stop(spu_context* ctx);
 void spu_halt(spu_context* ctx);

@@ -471,6 +471,12 @@ typedef struct spu_context {
     /* Index + 1 of the MFC slot this context last held (spu_channels.c
      * mfc_for); 0 = none. Checked against the slot's owner on every use. */
     uint32_t mfc_hint;
+    /* PS3_SPURT bit 0 (spu_channels.c): 1 = this host thread executed the full
+     * fence that ends an MFC command and has since touched nothing but this
+     * context's own registers, local store and MFC parameter latches. The next
+     * command then skips its leading fence (it would stand directly behind the
+     * other one). Every way out of straight-line lifted code clears it. */
+    uint32_t mfc_fence_ok;
     struct {
         uint32_t pc, gen, reg_gen;
         int32_t  img, ovl, task, slot;
@@ -1091,6 +1097,33 @@ void (*spu_take_interrupt(spu_context* ctx,
 
 /* Drain a translated call up to its explicit architectural return PC. */
 void spu_drain_call(spu_context* ctx, uint32_t return_pc);
+
+/* PS3_SPURT=<mask> (default 0; the Android port sets 39): the SPU runtime's
+ * own cost per job, each cut exact (same guest-visible behaviour). PS3_SPURT_AB=<mask>: those bits
+ * follow the in-run A/B instead (PS3RECOMP_AB_PERIOD, rsx_ab.h; on in the
+ * ab=1 half, off in the other). 0 until the first out-of-line spu_wrch read
+ * the environment (the inline paths then simply call the function).
+ *   1  SPURT_FENCE    one full fence per MFC command where there were four
+ *   2  SPURT_INLINE   MFC parameter latches inline in lifted code
+ *   4  SPURT_OVLHAVE  spu_overlay_note_get: resident fixed lifts before the compare
+ *   8  SPURT_GMWIDE   (A/B only) drives PS3_GM_WIDE
+ *  16  SPURT_OVLIDX   (A/B only) drives PS3_SPU_OVL_INDEX
+ *  32  SPURT_DIRECT   lifted code and regions call spu_wrch_mfc_cmd /
+ *                     spu_wrch_tag_update for MFC_Cmd / MFC_WrTagUpdate
+ *                     instead of going through spu_wrch's channel switch */
+#define SPURT_FENCE   1u
+#define SPURT_INLINE  2u
+#define SPURT_OVLHAVE 4u
+#define SPURT_GMWIDE  8u
+#define SPURT_OVLIDX  16u
+#define SPURT_DIRECT  32u
+extern volatile unsigned g_spurt_on;
+/* What spu_wrch does for MFC_Cmd and for MFC_WrTagUpdate, entered directly
+ * (spu_channels.c). Only called with SPURT_DIRECT set in g_spurt_on, which
+ * the runtime sets after its first spu_wrch and never with a per-channel
+ * diagnostic on. */
+void spu_wrch_mfc_cmd(spu_context* ctx, uint32_t v);
+void spu_wrch_tag_update(spu_context* ctx, uint32_t v);
 /* SPU_PCHIST=1: bucket SPU execution by the GPU module's own symbols.
  *
  * SPU_VRAMPC showed 3.7M VRAM writes from Host2Local_Body and ZERO from
@@ -1158,6 +1191,7 @@ static inline void spu_pchist_tick(const spu_context* ctx)
             }                                                              \
             void (*_tf)(spu_context*) = g_spu_trampoline_fn;    \
             g_spu_trampoline_fn = 0;                            \
+            (ctx)->mfc_fence_ok = 0;   /* PS3_SPURT: a hop is not straight-line code */ \
             yz_lockstep_tick(ctx);                             \
             spu_task_launch_check((ctx), (void*)_tf);          \
             if ((ctx)->int_enable &&                            \
