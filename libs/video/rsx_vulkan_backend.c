@@ -819,6 +819,10 @@ static void vk_eng_flush_at(int line);
 static void vk_eb_wait_inflight(void);   /* every batch submitted and not yet waited for */
 /* VK_PRESENT_PROF: what made the walker wait for the GPU, per present. */
 static unsigned s_pp_fb_drops, s_pp_inflight_waits, s_pp_slot_waits, s_pp_sync_waits;
+/* VK_PRESENT_PROF: what was full when a draw ended the batch (vk_eng_draw):
+ * vertex ring, index ring, uniform ring, no descriptor set. */
+static unsigned s_pp_full[4];
+static u32 vk_eb_ring_mb(int which);   /* the batch rings' sizes in MB (VK_EB_*_MB) */
 static double s_pp_fence_ms;            /* walker time blocked on submit_and_wait fences */
 /* VK_PRESENT_PROF: render passes. On a tiled GPU every pass that begins with
  * LOAD and ends with STORE moves its attachments in and out of tile memory,
@@ -2957,6 +2961,10 @@ static void vk_pp_note(void)
            s_pp[0] / s_pp_n, s_pp[1] / s_pp_n, s_pp[2] / s_pp_n, s_pp[3] / s_pp_n,
            (double)s_pp_fb_drops / s_pp_n, (double)s_pp_inflight_waits / s_pp_n,
            (double)s_pp_slot_waits / s_pp_n, (double)s_pp_sync_waits / s_pp_n);
+    VK_LOG("present profile: batch full by (per frame): vertex ring %.2f, index ring %.2f, uniform ring %.2f, "
+           "descriptor set %.2f (rings %u/%u/%u MB)\n",
+           (double)s_pp_full[0] / s_pp_n, (double)s_pp_full[1] / s_pp_n, (double)s_pp_full[2] / s_pp_n,
+           (double)s_pp_full[3] / s_pp_n, vk_eb_ring_mb(0), vk_eb_ring_mb(1), vk_eb_ring_mb(2));
     {
         char buf[256]; int o = 0;
         for (int i = 0; i < 16 && s_pp_sites[i].line && o < 200; i++)
@@ -3019,6 +3027,7 @@ static void vk_pp_note(void)
         s_pp_rp_begun = s_pp_rp_clear_begun = s_pp_rp_draws = s_pp_csnaps = s_pp_dsnaps = s_pp_sub_submits = 0;
     }
     s_pp_fb_drops = s_pp_inflight_waits = s_pp_slot_waits = s_pp_sync_waits = 0;
+    s_pp_full[0] = s_pp_full[1] = s_pp_full[2] = s_pp_full[3] = 0;
     s_pp[0] = s_pp[1] = s_pp[2] = s_pp[3] = 0.0;
     s_pp_n = 0;
 }
@@ -6787,9 +6796,27 @@ static VkImageView vk_eng_dummy_2d_view(void)
  * and the rings (which end a batch when full) are the limit. Nothing is
  * reused before a wait, as before.
  * -------------------------------------------------------------------------*/
-#define VK_EB_VB_BYTES   (64u << 20)
-#define VK_EB_IB_BYTES   (16u << 20)
-#define VK_EB_UB_BYTES   (32u << 20)
+/* VK_EB_VB_MB / VK_EB_IB_MB / VK_EB_UB_MB (default 64 / 16 / 32): the batch
+ * rings' sizes, read once. A full ring ends the batch with a submit-and-wait
+ * in the middle of the frame (VK_PRESENT_PROF "batch full by"): walking in
+ * inFAMOUS 2 that was ~2 a frame, ~12 ms of the RSX thread waiting. */
+static u32 vk_eb_ring_mb(int which)
+{
+    static u32 mb[3];
+    if (__builtin_expect(!mb[which], 0)) {
+        static const char* const knob[3] = { "VK_EB_VB_MB", "VK_EB_IB_MB", "VK_EB_UB_MB" };
+        static const u32 def[3] = { 64u, 16u, 32u };
+        const char* e = getenv(knob[which]);
+        long v = e && *e ? strtol(e, NULL, 10) : (long)def[which];
+        if (v < (long)def[which]) v = (long)def[which];
+        if (v > 512) v = 512;
+        mb[which] = (u32)v;
+    }
+    return mb[which];
+}
+#define VK_EB_VB_BYTES   ((VkDeviceSize)vk_eb_ring_mb(0) << 20)
+#define VK_EB_IB_BYTES   ((VkDeviceSize)vk_eb_ring_mb(1) << 20)
+#define VK_EB_UB_BYTES   ((VkDeviceSize)vk_eb_ring_mb(2) << 20)
 #define VK_EB_SB_BYTES   (64u << 20)   /* texture upload staging */
 #define VK_EB_MAX_SETS   1024u
 #define VK_EB_SUB_CMDS   32u
@@ -7776,6 +7803,9 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
                     break;
                 }
             }
+            if (vk_pp_on())
+                s_pp_full[voff == (VkDeviceSize)-1 ? 0 : ioff == (VkDeviceSize)-1 ? 1 :
+                          ups == (VkDeviceSize)-1 ? 2 : 3]++;
             if (tries || !s_eb_pending) { batched = 0; break; }
             vk_eng_flush();
         }
