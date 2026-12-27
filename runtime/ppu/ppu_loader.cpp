@@ -3931,6 +3931,10 @@ static void ppu_thread_entry_trampoline(ppu_context* ctx)
                 code, (uint32_t)ctx->cia);
         return;
     }
+    /* Decide the memory-diagnostics gate (vm_inline_ok) before any guest code runs: with
+     * gen_memfast.sh the lifted code may read it once per function, and a function entered
+     * while it was still 0 would take the out-of-line accessors until it returns. */
+    (void)vm_diag();
     g_active_ctx = ctx;
     fn(ctx);
     while (PPU_TRAMP(ctx)) { void (*tf)(void*) = PPU_TRAMP(ctx); PPU_TRAMP(ctx) = 0; tf(ctx); }
@@ -4227,6 +4231,10 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
         fprintf(stderr, "[ppu] argc=%u argv=0x%08X\n", argc_n, argv_base);
     }
     fprintf(stderr, "[ppu] run: code 0x%08X, toc 0x%08X, sp 0x%08X\n", code, toc, stack_top);
+    /* Decide the memory-diagnostics gate (vm_inline_ok) before any guest code runs: with
+     * gen_memfast.sh the lifted code may read it once per function, and a function entered
+     * while it was still 0 would take the out-of-line accessors until it returns. */
+    (void)vm_diag();
     g_active_ctx = &ctx;
     ppu_resv_register(&ctx);   /* main/entry thread: join the reservation set too */
     fn(&ctx);
