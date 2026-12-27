@@ -77,8 +77,9 @@
  * depth clamp and the depth-bounds test in the render state and has the
  * rect clears, copies, occlusion queries and depth readback below; the
  * inFAMOUS engine (RSX_BE_INFAMOUS_ENGINE, rsx_draw_engine.h) has none of
- * those ops, and its depth clamp comes per draw (set_depth_clamp, not yet
- * honoured here: drawn clipped). */
+ * those ops, and its depth clamp comes per draw (set_depth_clamp ->
+ * vk_eng_set_depth_clamp: a second set of pipeline variants, since
+ * depthClampEnable is pipeline state here). */
 #ifdef RSX_BE_INFAMOUS_ENGINE
 #define VK_RS_DEPTH_CLAMP(rs)  ((void)(rs), 0)
 #define VK_RS_DEPTH_BOUNDS(rs) ((void)(rs), 0)
@@ -1100,6 +1101,10 @@ static unsigned s_pp_rp_ended[VK_PPR__N];    /* of them, found a pass open and e
 static unsigned s_pp_rp_begun, s_pp_rp_clear_begun, s_pp_rp_draws, s_pp_csnaps, s_pp_dsnaps, s_pp_sub_submits;
 static unsigned s_pp_fbf;        /* draws that read their own target as an input attachment */
 static unsigned s_pp_fbf_barriers;   /* of them, preceded by the self-dependency barrier */
+static unsigned s_pp_zclamp_draws;   /* draws drawn depth-clamped (vk_eng_set_depth_clamp) */
+#ifdef RSX_BE_INFAMOUS_ENGINE
+static int s_eng_depth_clamp_ab;     /* VK_DEPTH_CLAMP=2 (test only): clamp in rsx_ab_on() phases only */
+#endif
 static struct { int line; unsigned n; } s_pp_rsites[8];
 static void vk_pp_rsite(int line)
 {
@@ -3289,6 +3294,11 @@ static void vk_pp_note(void)
                    "(%.1f behind a barrier), %.1f colour snapshots left\n",
                    (double)s_pp_fbf / s_pp_n, (double)s_pp_fbf_barriers / s_pp_n, (double)s_pp_csnaps / s_pp_n);
         s_pp_fbf = s_pp_fbf_barriers = 0;
+#ifdef RSX_BE_INFAMOUS_ENGINE
+        VK_LOG("present profile: depth clamp%s: %.1f draws a frame drawn clamped\n",
+               s_eng_depth_clamp_ab ? " (VK_DEPTH_CLAMP=2, A/B phases)" : "", (double)s_pp_zclamp_draws / s_pp_n);
+#endif
+        s_pp_zclamp_draws = 0;
         o = 0;
         for (int i = 0; i < VK_PPR__N && o < 220; i++)
             o += snprintf(buf + o, sizeof buf - (size_t)o, " %s %.1f/%.1f;", s_pp_rp_name[i],
@@ -5378,6 +5388,7 @@ typedef struct vk_eng_pipe {
     u32                 vol_mask;        /* the Texture3D ones among them */
     u32                 fbf_mask;        /* colour attachments the pixel program reads (vk_fbf_mode) */
     VkPipeline          variant[VK_ENG_TOPOLOGIES];
+    VkPipeline          variant_clamp[VK_ENG_TOPOLOGIES];  /* depthClampEnable (set_depth_clamp) */
     unsigned long long  vs_key, fs_key;  /* the SPIR-V cache file names (vk_eng_hlsl_key) */
 } vk_eng_pipe;
 
@@ -6162,8 +6173,10 @@ static void vk_fbf_class_switch(VkFormat cf, u32 n)
     for (u32 i = 0; i < VK_ENG_MAX_PIPE; i++) {
         vk_eng_pipe* Q = &s_epipe[i];
         if (!Q->used || Q->fbf_mask || Q->rt_fmt != cf || Q->rt_count != n) continue;
-        for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++)
+        for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++) {
             if (Q->variant[t]) { pvkDestroyPipeline(s_vk.device, Q->variant[t], NULL); Q->variant[t] = VK_NULL_HANDLE; dropped++; }
+            if (Q->variant_clamp[t]) { pvkDestroyPipeline(s_vk.device, Q->variant_clamp[t], NULL); Q->variant_clamp[t] = VK_NULL_HANDLE; dropped++; }
+        }
     }
     s_e2.fbf_class[fi][n] = 1;
     vk_ds_forget();
@@ -6245,7 +6258,10 @@ static char* vk_eng_trim_outputs(const char* ps_hlsl, u32 rt_count)
     return out;
 }
 
-static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx);
+static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx, int clamp);
+#ifdef RSX_BE_INFAMOUS_ENGINE
+static int s_eng_depth_clamp;     /* set_depth_clamp: the next draw clamps instead of clipping */
+#endif
 static void vk_eng_pipeline_release(void* user, u32 pipeline);
 static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hlsl,
                                   const rsx_be_render_state* rs, const rsx_vertex_layout_plan* layout,
@@ -6301,7 +6317,7 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
          * time could only drop the draw. Triangle lists are what such passes
          * draw (quads arrive expanded). */
         vk_fbf_class_switch(cf, rt_count);
-        if (!vk_fbf_pipe_layout(P->cube_mask != 0) || !vk_eng_variant(P, 3u)) {
+        if (!vk_fbf_pipe_layout(P->cube_mask != 0) || !vk_eng_variant(P, 3u, 0)) {
             VK_LOG("engine: framebuffer fetch pipeline fs=%016llx did not build; the engine copies instead\n",
                    P->fs_key);
             vk_eng_pipeline_release(user, slot + 1u);
@@ -6324,19 +6340,26 @@ static void vk_eng_pipeline_release(void* user, u32 pipeline)
     vk_eng_pipe* P = &s_epipe[pipeline - 1];
     for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++)
         if (P->variant[t]) pvkDestroyPipeline(s_vk.device, P->variant[t], NULL);
+    for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++)
+        if (P->variant_clamp[t]) pvkDestroyPipeline(s_vk.device, P->variant_clamp[t], NULL);
     if (P->vs) pvkDestroyShaderModule(s_vk.device, P->vs, NULL);
     if (P->fs) pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
     memset(P, 0, sizeof *P);
     if (s_e2.pipeline == pipeline) s_e2.pipeline = 0;
 }
 
-static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+/* `clamp`: the per-draw depth clamp of the inFAMOUS engine (set_depth_clamp,
+ * NV4097_SET_ZMIN_MAX_CONTROL). depthClampEnable is static pipeline state, so
+ * a clamped draw gets its own variant, built the first time it is needed. */
+static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx, int clamp)
 {
+    clamp = clamp && s_vk.depth_clamp_ok;
+    VkPipeline* const slot = clamp ? &P->variant_clamp[topo_idx] : &P->variant[topo_idx];
     static const VkPrimitiveTopology topo[VK_ENG_TOPOLOGIES] = {
         VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
         VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP };
-    if (P->variant[topo_idx]) return P->variant[topo_idx];
+    if (*slot) return *slot;
     VkRenderPass rp = vk_eng_render_pass_ex(P->rt_fmt, P->rt_count, 0u, vk_fbf_kind(P));
     if (!rp || P->nslots > VK_GUEST_ATTRS) return VK_NULL_HANDLE;
     const VkPipelineLayout layout = P->fbf_mask ? vk_fbf_pipe_layout(P->cube_mask != 0)
@@ -6369,7 +6392,7 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
      * screen the same one D3D's viewport produces. */
     VkPipelineRasterizationStateCreateInfo ras = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-        .depthClampEnable = (VK_RS_DEPTH_CLAMP(rs) && s_vk.depth_clamp_ok) ? VK_TRUE : VK_FALSE,
+        .depthClampEnable = ((clamp || VK_RS_DEPTH_CLAMP(rs)) && s_vk.depth_clamp_ok) ? VK_TRUE : VK_FALSE,
         .polygonMode = VK_POLYGON_MODE_FILL,
         .cullMode = !rs->cull_enable ? VK_CULL_MODE_NONE
                   : (rs->cull_face == 0x0404u || rs->cull_face == 0x0408u) ? VK_CULL_MODE_FRONT_BIT
@@ -6488,20 +6511,32 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
         }
         pend = fopen(s_pg.pending, "w");
         if (pend) {
-            fprintf(pend, "%016llx %016llx topo=%u rt=%u fmt=%d cube=0x%x slots=%u stride=%u blend=%u mrt=0x%x mask=0x%x depth=%u/%u stencil=%u\n",
+            fprintf(pend, "%016llx %016llx topo=%u rt=%u fmt=%d cube=0x%x slots=%u stride=%u blend=%u mrt=0x%x mask=0x%x depth=%u/%u stencil=%u zclamp=%d\n",
                     P->vs_key, P->fs_key, (unsigned)topo_idx, (unsigned)P->rt_count, (int)P->rt_fmt,
                     (unsigned)P->cube_mask, (unsigned)P->nslots, (unsigned)P->stride,
                     (unsigned)rs->blend_enable, (unsigned)rs->blend_mrt, (unsigned)rs->color_mask,
-                    (unsigned)rs->depth_test, (unsigned)rs->depth_write, (unsigned)rs->stencil_enable);
+                    (unsigned)rs->depth_test, (unsigned)rs->depth_write, (unsigned)rs->stencil_enable, clamp);
             fclose(pend);
         }
     }
-    if (vk_create_graphics_pipeline(&gci, &P->variant[topo_idx]) != VK_SUCCESS) {
+    const double clamp_t0 = clamp ? vk_pc_now() : 0.0;
+    if (vk_create_graphics_pipeline(&gci, slot) != VK_SUCCESS) {
         VK_LOG("engine: vkCreateGraphicsPipelines failed\n");
-        P->variant[topo_idx] = VK_NULL_HANDLE;
+        *slot = VK_NULL_HANDLE;
+    }
+    if (clamp) {
+        /* Each clamped variant is built once and kept in P->variant_clamp;
+         * this says how many there are and what building them cost, so a
+         * slow stretch after the clamp went in can be told from a steady
+         * per-frame cost (the count stops growing once the area's casters
+         * have all been seen). */
+        static u32 n; static double ms;
+        ms += (vk_pc_now() - clamp_t0) * 1e3; n++;
+        if (n == 1u || n == 16u || n == 64u || !(n % 256u))
+            VK_LOG("engine: %u depth-clamp pipeline variants built so far, %.0f ms in all\n", n, ms);
     }
     if (pend) remove(s_pg.pending);
-    return P->variant[topo_idx];
+    return *slot;
 }
 
 static void vk_eng_bind_pipeline(void* user, u32 pipeline) { (void)user; s_e2.pipeline = pipeline; }
@@ -6684,6 +6719,35 @@ static void vk_eng_set_depth_bounds(void* user, float min, float max)
  * [0.5, 1), where nearly all of a perspective scene's depth sits, so Z24 units
  * carry over as they are and a Z16 unit is 256 of them. */
 #ifdef RSX_BE_INFAMOUS_ENGINE
+/* The inFAMOUS draw engine's per-draw depth clamp (eng_apply_depth_clip:
+ * ZMIN_MAX_CONTROL's clamp bit set, or near/far clipping off). This backend
+ * used to leave the op out and draw every such draw CLIPPED at the near and
+ * far planes. inFAMOUS 2 draws its sun-shadow casters that way ("pancaking":
+ * a caster between the sun and the shadow frustum's near plane lands on depth
+ * 0), so on Vulkan a caster crossing that plane was cut out of the shadow map
+ * -- whole, or the part of it in front of the plane -- and the cut moved with
+ * the camera and the sun-fitted frustum from frame to frame: a neighbouring
+ * building's shadow on a wall or the street there one moment, partly or
+ * wholly gone the next (the Metal backend has honoured the op all along).
+ * VK_DEPTH_CLAMP=0: ignore it, as before (read once);
+ * PS3RECOMP_ENG_DEPTH_CLAMP=0 in PS3_TOGGLE_FILE does the same live, from
+ * the engine's side. A device without depthClamp keeps clipping.
+ * VK_DEPTH_CLAMP=2 is a test mode: clamp in rsx_ab_on() phases only
+ * (PS3RECOMP_AB_PERIOD), both in one run. */
+static void vk_eng_set_depth_clamp(void* user, int clamp)
+{
+    (void)user;
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char* e = getenv("VK_DEPTH_CLAMP");
+        on = !(e && *e == '0');
+        s_eng_depth_clamp_ab = (e && *e == '2');
+        VK_LOG("engine: per-draw depth clamp %s (device depthClamp %d)\n",
+               on ? (s_eng_depth_clamp_ab ? "honoured in A/B phases (VK_DEPTH_CLAMP=2)" : "honoured")
+                  : "ignored (VK_DEPTH_CLAMP=0)", s_vk.depth_clamp_ok);
+    }
+    s_eng_depth_clamp = on && clamp;
+}
 /* The inFAMOUS draw engine passes POLY_OFFSET_BIAS as given and the scale. */
 static void vk_eng_set_depth_bias(void* user, float constant, float slope)
 {
@@ -8054,7 +8118,13 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     if (!dview) { s_eng_draw_fail = __LINE__; return; }
     const u32 dkey = (zo && dview == zo->im.view) ? s_eng_bound.depth : 0xFFFFFFFFu;
 
-    VkPipeline pipe = vk_eng_variant(P, (u32)topology - 1u);
+#ifdef RSX_BE_INFAMOUS_ENGINE
+    const int zclamp = s_eng_depth_clamp && s_vk.depth_clamp_ok && (!s_eng_depth_clamp_ab || rsx_ab_on());
+#else
+    const int zclamp = 0;
+#endif
+    if (zclamp) s_pp_zclamp_draws++;
+    VkPipeline pipe = vk_eng_variant(P, (u32)topology - 1u, zclamp);
     /* Framebuffer fetch: the pass kind this pipeline was built against, the
      * framebuffer of that kind, and for a fetching pipeline the set that
      * names the framebuffer's colour views as input attachments (taken here:
@@ -9491,6 +9561,9 @@ static const rsx_draw_backend s_vk_engine_backend = {
     .set_depth_bounds     = vk_eng_set_depth_bounds,
 #endif
     .set_depth_bias       = vk_eng_set_depth_bias,
+#ifdef RSX_BE_INFAMOUS_ENGINE
+    .set_depth_clamp      = vk_eng_set_depth_clamp,
+#endif
 #ifdef RSX_BE_HAS_BLEND_COLOR  /* PES draw engine only; the Resistance engine has no such op */
     .set_blend_color      = vk_eng_set_blend_color,
 #endif
