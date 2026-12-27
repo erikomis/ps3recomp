@@ -239,8 +239,20 @@ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
     mark_class(rsx, M_NV4097_NOP,           1, RSX_DSP_CLASS_EXEC);
 }
 
+/* tex_wgen: register index -> texture unit. 0x1840..0x187C is CONTROL3 of
+ * unit (idx - 0x610); 0x1A00..0x1BFC is eight words per unit. One range test
+ * on the store path for every other register. */
+static inline void dsp_tex_wgen(rsx_dispatch* rsx, u32 idx, u32 arg)
+{
+    if (__builtin_expect(idx - 0x610u < 0xF0u, 0) && rsx->regs[idx] != arg) {
+        if (idx < 0x620u) rsx->tex_wgen[idx - 0x610u]++;
+        else if (idx >= 0x680u) rsx->tex_wgen[(idx - 0x680u) >> 3]++;
+    }
+}
+
 void rsx_dispatch_seed_registers(rsx_dispatch* rsx, const u32* regs, u32 count)
 {
+    for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) rsx->tex_wgen[u]++;
     if (count > RSX_DSP_NUM_REGS)
         count = RSX_DSP_NUM_REGS;
     memcpy(rsx->regs, regs, count * sizeof(u32));
@@ -426,6 +438,7 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
         }
     }
     rsx->seen[idx]++;
+    dsp_tex_wgen(rsx, idx, arg);
     rsx->regs[idx] = arg;
 
     /* RSX_DSP_DIRECT (on unless 0): a method that once fell through every
@@ -694,6 +707,7 @@ void rsx_dispatch_methods_be(rsx_dispatch* rsx, u32 method, const u8* be, u32 co
             n_const++;
         } else if (s_direct[idx] & direct_on) {
             rsx->seen[idx]++;
+            dsp_tex_wgen(rsx, idx, arg);
             rsx->regs[idx] = arg;
             n_direct++;
         } else {

@@ -2285,18 +2285,74 @@ static u64 eng_current_fp_structural(void)
  * 0 = each decodes its own. */
 static int s_texreg_once = -1;
 static void eng_texreg_once_set(int id, int v) { (void)id; __atomic_store_n(&s_texreg_once, v != 0, __ATOMIC_RELAXED); }
+/* PS3RECOMP_ENG_TEX_WGEN=1 (inf2_work/rsxcpu patch 04; live only in the "on"
+ * half of PS3RECOMP_AB_PERIOD; 2 = verify): a unit is decoded again only when
+ * the dispatcher's tex_wgen for it moved, and the cube and volume masks are
+ * kept while no unit moved. The decode is a function of the unit's nine
+ * registers alone and the count moves whenever one of them changes value, so
+ * the result is the same. =2 decodes all sixteen as well on every draw,
+ * compares, and uses the fresh decode: "[texwgen] verify: N draws, M
+ * MISMATCH". (After the tex_wgen of ThiagoFraga761/infamous2-pc, MIT.) */
+static int eng_rc_phase(void);
+static u32 eng_volume_mask(const rsx_dsp_texture tex[RSX_DSP_NUM_TEXTURES]);
+static u32 eng_cube_mask(const rsx_dsp_texture tex[RSX_DSP_NUM_TEXTURES]);
+static int s_twg_mode = -1;
+static int s_twg_masks_ok;             /* s_twg_cube / s_twg_vol describe this draw's units */
+static u32 s_twg_cube, s_twg_vol;
+static u64 s_twg_draws, s_twg_redone, s_twg_checked, s_twg_bad;
 static void eng_draw_textures(rsx_dsp_texture tex[RSX_DSP_NUM_TEXTURES])
 {
     static u32 serial;
     static rsx_dsp_texture c[RSX_DSP_NUM_TEXTURES];
+    static u32 cg[RSX_DSP_NUM_TEXTURES];
+    static int primed;                 /* c[] and cg[] agree with the register file */
     if (__builtin_expect(s_texreg_once < 0, 0)) ps3_toggle_watch(PS3T_ENG_TEXREG_ONCE, eng_texreg_once_set);
+    if (__builtin_expect(s_twg_mode < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_ENG_TEX_WGEN");
+        s_twg_mode = e ? atoi(e) : 0;
+        if (s_twg_mode < 0 || s_twg_mode > 2) s_twg_mode = 0;
+    }
     if (!__atomic_load_n(&s_texreg_once, __ATOMIC_RELAXED)) {
         for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) rsx_dsp_get_texture(&g.rsx, u, &tex[u]);
-        serial = 0;
+        serial = 0; primed = 0; s_twg_masks_ok = 0;
         return;
     }
     if (serial != s_draw_serial) {
-        for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) rsx_dsp_get_texture(&g.rsx, u, &c[u]);
+        if (s_twg_mode && eng_rc_phase()) {
+            u32 moved = 0;
+            for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) {
+                const u32 gen = g.rsx.tex_wgen[u];
+                if (!primed || cg[u] != gen) {
+                    rsx_dsp_get_texture(&g.rsx, u, &c[u]);
+                    cg[u] = gen; moved++;
+                }
+            }
+            primed = 1;
+            s_twg_draws++; s_twg_redone += moved;
+            if (s_twg_mode == 2) {
+                rsx_dsp_texture f[RSX_DSP_NUM_TEXTURES];
+                for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) rsx_dsp_get_texture(&g.rsx, u, &f[u]);
+                s_twg_checked++;
+                if (memcmp(f, c, sizeof c) ||
+                    (!moved && s_twg_masks_ok && (s_twg_cube != eng_cube_mask(f) || s_twg_vol != eng_volume_mask(f)))) {
+                    if (s_twg_bad++ < 16)
+                        fprintf(stderr, "[texwgen] MISMATCH frame %u draw %u\n", g.frames, g.guest_draws);
+                    memcpy(c, f, sizeof c); moved = 1;
+                }
+                if ((s_twg_checked & 0xFFFFFu) == 0)
+                    fprintf(stderr, "[texwgen] verify: %llu draws, %llu MISMATCH; %.2f of 16 units decoded a draw\n",
+                            (unsigned long long)s_twg_checked, (unsigned long long)s_twg_bad,
+                            (double)s_twg_redone / (double)s_twg_draws);
+            } else if ((s_twg_draws & 0x3FFFFFu) == 0)
+                fprintf(stderr, "[texwgen] %llu draws, %.2f of 16 units decoded a draw\n",
+                        (unsigned long long)s_twg_draws, (double)s_twg_redone / (double)s_twg_draws);
+            if (moved || !s_twg_masks_ok) {
+                s_twg_cube = eng_cube_mask(c); s_twg_vol = eng_volume_mask(c); s_twg_masks_ok = 1;
+            }
+        } else {
+            for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; ++u) rsx_dsp_get_texture(&g.rsx, u, &c[u]);
+            primed = 0; s_twg_masks_ok = 0;
+        }
         serial = s_draw_serial;
     }
     memcpy(tex, c, sizeof c);
@@ -2643,8 +2699,8 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
      * of all sixteen units and three microcode walks per draw). */
     rsx_dsp_texture tex[RSX_DSP_NUM_TEXTURES];
     eng_draw_textures(tex);
-    const u32 cube_mask = eng_cube_mask(tex);
-    const u32 vol_mask = eng_volume_mask(tex);
+    const u32 cube_mask = s_twg_masks_ok ? s_twg_cube : eng_cube_mask(tex);   /* PS3RECOMP_ENG_TEX_WGEN */
+    const u32 vol_mask = s_twg_masks_ok ? s_twg_vol : eng_volume_mask(tex);
     const u32 vtex_mask = eng_vtex_mask();
     /* Texture input gamma (upstream PR #305, ported): TEXTURE_ADDRESS bits
      * 20..23 ask for sRGB-to-linear on the sampled lanes. Only units the

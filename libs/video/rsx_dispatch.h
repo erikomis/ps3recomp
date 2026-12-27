@@ -155,6 +155,12 @@ struct rsx_dispatch {
      * seed), so a consumer that derived something from the transform
      * program can tell it is still the same without comparing the words. */
     u32 vp_gen;
+
+    /* Per fragment texture unit: bumped whenever one of the nine registers
+     * rsx_dsp_get_texture reads for it changes value (SET_TEXTURE_OFFSET ..
+     * BORDER_COLOR and CONTROL3), so a consumer can keep the unit's decode
+     * while the count stands. (The tex_wgen of ThiagoFraga761/infamous2-pc.) */
+    u32 tex_wgen[RSX_DSP_NUM_TEXTURES];
 };
 
 /* ---- lifecycle -------------------------------------------------------- */
