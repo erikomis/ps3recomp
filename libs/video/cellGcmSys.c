@@ -1471,17 +1471,19 @@ static u32 nv309e_swz(u32 x, u32 y, u32 l2w, u32 l2h)
 static void gcm_row_copy(u32 d, u32 s, u32 n)
 {
     extern u8* vm_base;
-    const u32 l0 = d & ~127u, l1 = (d + n - 1) & ~127u;
+    /* 64-bit line cursor: the caller allows d + n == 2^32, where l1 is
+     * 0xFFFFFF80 and a 32-bit `a += 128` would wrap to 0 and never pass it. */
+    const u64 l0 = d & ~127u, l1 = ((u64)d + n - 1) & ~127ull;
     u64 mask = 0; int locked = 0;
-    for (u32 a = l0; a <= l1; a += 128)
-        if (spu_coh_is_reserved(a)) {
+    for (u64 a = l0; a <= l1; a += 128)
+        if (spu_coh_is_reserved((u32)a)) {
             mask = spu_lockline_mask_range(d, n); spu_lockline_lock_mask(mask); locked = 1; break; }
     memmove(vm_base + d, vm_base + s, n);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    for (u32 a = l0; a <= l1; a += 128)
-        if (spu_coh_is_reserved(a)) {
+    for (u64 a = l0; a <= l1; a += 128)
+        if (spu_coh_is_reserved((u32)a)) {
             if (!locked) { mask = spu_lockline_mask_range(d, n); spu_lockline_lock_mask(mask); locked = 1; }
-            spu_coh_notify_write_from_ppu(a);
+            spu_coh_notify_write_from_ppu((u32)a);
         }
     if (locked) spu_lockline_unlock_mask(mask);
 }
@@ -1666,10 +1668,22 @@ static void nv3089_blit(void)
               for (u32 y = 0; y < out_h; y++) {
                   const u32 dy = out_y + y;
                   if (dy < cy0 || dy >= cy1) continue;
-                  const u64 sa = (u64)src + (u64)(sy0 + y) * in_pitch + (u64)(sx0 + xa) * bpp;
-                  const u64 da = (u64)dst + (u64)dy * dst_pitch + (u64)(out_x + xa) * bpp;
-                  if (sa + n > 0x100000000ull || da + n > 0x100000000ull) continue;
-                  gcm_row_copy((u32)da, (u32)sa, n);
+                  u64 sa = (u64)src + (u64)(sy0 + y) * in_pitch + (u64)(sx0 + xa) * bpp;
+                  u64 da = (u64)dst + (u64)dy * dst_pitch + (u64)(out_x + xa) * bpp;
+                  u64 rn = n;
+                  /* The bounds of the guest accessors (ppu_loader.cpp vm_oob,
+                   * vm_null_store): inside the mapped arena (ppu_vm_size; 0 =
+                   * the whole 4 GB is backed) and never into the null page.
+                   * The part of the row inside them is copied, the rest is
+                   * dropped, as the accessors drop those pixels one by one. */
+                  const u64 lim = ppu_vm_size ? (u64)ppu_vm_size : 0x100000000ull;
+                  if (da < 0x1000u) { const u64 cut = 0x1000u - da;
+                                      if (cut >= rn) continue;
+                                      da += cut; sa += cut; rn -= cut; }
+                  if (da >= lim || sa >= lim) continue;
+                  if (da + rn > lim) rn = lim - da;
+                  if (sa + rn > lim) rn = lim - sa;
+                  gcm_row_copy((u32)da, (u32)sa, (u32)rn);
               }
           }
           goto blit_done;
