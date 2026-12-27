@@ -3458,6 +3458,7 @@ static void eng_ds_frame_end(u32 frame_draws)
  *   four A/Bs against the same "off" halves in one run. */
 static u32 s_rc_frame = ~0u;
 static int s_rc_phase = 1;
+static int s_rc_clock = 1;             /* the clock's half this frame (the [rsxcpu] line), whatever the scope */
 static int s_rc_only = -1;             /* RC_ROTATE: the knob of this on half (0..3), -1 = all of them */
 static int eng_rc_phase(void)
 {
@@ -3466,17 +3467,22 @@ static int eng_rc_phase(void)
         if (rot < 0) { const char* e = getenv("PS3RECOMP_ENG_RC_ROTATE"); rot = (e && *e == '1') ? 1 : 0; }
         s_rc_frame = g.frames;
         const double p = rsx_ab_period();
-        if (p <= 0.0) { s_rc_phase = 1; s_rc_only = -1; }
+        if (p <= 0.0) { s_rc_phase = s_rc_clock = 1; s_rc_only = -1; }
         else {
             struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
             const long long k = (long long)(((double)ts.tv_sec + (double)ts.tv_nsec * 1e-9) / p);   /* as rsx_ab_phase_at */
-            s_rc_phase = (k & 1) == 0;
+            s_rc_clock = (k & 1) == 0;
+            s_rc_phase = s_rc_clock;
             s_rc_only = rot ? (int)((k >> 1) & 3) : -1;
+            if (rsx_ab_scope_new()) { s_rc_phase = 1; s_rc_only = -1; }   /* PS3RECOMP_AB_SCOPE=new: these stay as set */
         }
     }
     return s_rc_phase;
 }
 static inline int eng_rc_live(int knob) { return eng_rc_phase() && (s_rc_only < 0 || s_rc_only == knob); }
+/* Switches added after PS3RECOMP_AB_SCOPE: the clock's half, sampled once a
+ * frame (a draw never sees a flip), whatever the scope. */
+static inline int eng_ab_new(void) { (void)eng_rc_phase(); return s_rc_clock; }
 #define ENG_RC_KNOB(fn, name, knob)                                                   \
     static int fn##_v = -1;                                                           \
     static inline int fn(void)                                                        \
@@ -3501,7 +3507,7 @@ static void eng_rc_stat_frame(u32 frame_draws)
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ct) == 0) c = (u64)ct.tv_sec * 1000000000ull + (u64)ct.tv_nsec;
     clock_gettime(CLOCK_MONOTONIC, &mt);
     const u64 now = (u64)mt.tv_sec * 1000000000ull + (u64)mt.tv_nsec;
-    const int ph = s_rc_phase ? 1 : 0;          /* the half the frame just drawn ran in ... */
+    const int ph = s_rc_clock ? 1 : 0;          /* the half the frame just drawn ran in ... */
     const int only = s_rc_only;
     (void)eng_rc_phase();                       /* ... and the next frame's, sampled every frame */
     if (cpu_last && c > cpu_last && frame_draws > 1000) {
