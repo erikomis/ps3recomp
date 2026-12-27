@@ -149,7 +149,16 @@ SPRN __m128 _mm_mul_ps(__m128 a, __m128 b) { return a * b; }
 SPRN __m128 _mm_fmadd_ps(__m128 a, __m128 b, __m128 c)  { return vfmaq_f32(c, a, b); }             /* a*b + c */
 SPRN __m128 _mm_fmsub_ps(__m128 a, __m128 b, __m128 c)  { return vfmaq_f32(vnegq_f32(c), a, b); }  /* a*b - c */
 SPRN __m128 _mm_fnmadd_ps(__m128 a, __m128 b, __m128 c) { return vfmsq_f32(c, a, b); }             /* c - a*b */
+/* Under -frounding-math clang turns vcgtq_f32/vceqq_f32 into four scalar compares (about 20 instructions with the
+ * lane moves). One FCMGT/FCMEQ gives the same mask for every input and FPCR (spurt's fcmp_test: 80 M vectors,
+ * specials, denormals, RZ and FZ on and off; tests/test_spu_helpers_v2.c), so with SPU_HELPERS_V2 write the
+ * instruction. SPR_NO_ASM_FCMP keeps the old form. */
+#if defined(SPU_HELPERS_V2) && !defined(SPR_NO_ASM_FCMP)
+SPRN __m128 _mm_cmpgt_ps(__m128 a, __m128 b) { __m128 r; __asm__("fcmgt %0.4s, %1.4s, %2.4s" : "=w"(r) : "w"(a), "w"(b)); return r; }
+SPRN __m128 _mm_cmpeq_ps(__m128 a, __m128 b) { __m128 r; __asm__("fcmeq %0.4s, %1.4s, %2.4s" : "=w"(r) : "w"(a), "w"(b)); return r; }
+#else
 SPRN __m128 _mm_cmpgt_ps(__m128 a, __m128 b) { return vreinterpretq_f32_u32(vcgtq_f32(a, b)); }
 SPRN __m128 _mm_cmpeq_ps(__m128 a, __m128 b) { return vreinterpretq_f32_u32(vceqq_f32(a, b)); }
+#endif
 
 #endif /* SPU_REGION_NEON_H */

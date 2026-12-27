@@ -59,6 +59,13 @@
 typedef __m128i V;
 #define SPR_I  static inline __attribute__((always_inline))
 #define SPR_COLD static __attribute__((noinline, cold, unused))
+/* the exact float paths (spr_x_*): with SPU_HELPERS_V2 they keep the caller's q8-q31 (preserve_all), so the region
+ * around a call of one need not keep its vectors on the stack for it */
+#if defined(SPU_HELPERS_V2) && defined(__clang__) && !defined(SPU_HELPERS_V2_NO_PA)
+#define SPR_XCOLD static __attribute__((noinline, cold, preserve_all, unused))
+#else
+#define SPR_XCOLD SPR_COLD
+#endif
 #define SPR_UNLIKELY(x) __builtin_expect(!!(x), 0)
 
 SPR_I V    spr_v(u128 a) { V v; memcpy(&v, &a, 16); return v; }
@@ -136,13 +143,22 @@ SPR_I V spr_insd(V val, V old, uint32_t a) {
 SPR_I V spr_mag(V r) { return _mm_add_epi32(r, r); }
 SPR_I V spr_max(V a, V b) { return _mm_max_epu32(a, b); }
 SPR_I int spr_bad(V m) {
+#if defined(SPU_HELPERS_V2) && defined(__aarch64__)
+    /* the same lane mask from one CMHS, one AND and one ADDV: two instructions and a constant vector fewer */
+    return (int)vaddvq_u32(vandq_u32(vcgeq_u32(m, vdupq_n_u32(SPR_LIM)), (uint32x4_t){ 1, 2, 4, 8 }));
+#else
     const V k = _mm_set1_epi32((int)SPR_LIM);
     return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_max_epu32(m, k), m)));
+#endif
 }
 /* the same for a compare's operands: FLT_MAX itself compares as it should, what is beyond it (biased exponent 255) does not */
 SPR_I int spr_badc(V m) {
+#if defined(SPU_HELPERS_V2) && defined(__aarch64__)
+    return (int)vaddvq_u32(vandq_u32(vcgeq_u32(m, vdupq_n_u32(0xFF000000u)), (uint32x4_t){ 1, 2, 4, 8 }));
+#else
     const V k = _mm_set1_epi32((int)0xFF000000u);
     return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_max_epu32(m, k), m)));
+#endif
 }
 SPR_I V spr_canon(V r) { return _mm_andnot_si128(_mm_cmpeq_epi32(_mm_add_epi32(r, r), _mm_setzero_si128()), r); }
 /* A value the C compiler knows nothing about. It takes floating point for IEEE's, denormals included: x * 1.0 and
@@ -164,15 +180,15 @@ SPR_I V spr_fceq(V a, V b)  { return spr_k(spr_i(_mm_cmpeq_ps(spr_f(a), spr_f(b)
 SPR_I V spr_fcmgt(V a, V b) { return spr_k(spr_i(_mm_cmpgt_ps(spr_f(spr_abs(a)), spr_f(spr_abs(b))))); }
 SPR_I V spr_fcmeq(V a, V b) { return spr_k(spr_i(_mm_cmpeq_ps(spr_f(spr_abs(a)), spr_f(spr_abs(b))))); }
 /* the exact forms, any operand: the host's result where it is in range, integers in the other lanes */
-#define SPR_X2(name, expr) SPR_COLD V spr_x_##name(V a_, V b_) { const V f = spr_##name(a_, b_); const int m = spr_bad(spr_mag(f)); \
+#define SPR_X2(name, expr) SPR_XCOLD V spr_x_##name(V a_, V b_) { const V f = spr_##name(a_, b_); const int m = spr_bad(spr_mag(f)); \
     if (!m) return f; \
     const u128 a = spr_u(a_), b = spr_u(b_); u128 r = spr_u(f); \
     for (int i = 0; i < 4; i++) if (m >> i & 1) { const uint32_t x = a._u32[i], y = b._u32[i]; r._u32[i] = (expr); } return spr_v(r); }
-#define SPR_X3(name, expr) SPR_COLD V spr_x_##name(V a_, V b_, V c_) { const V f = spr_##name(a_, b_, c_); const int m = spr_bad(spr_mag(f)); \
+#define SPR_X3(name, expr) SPR_XCOLD V spr_x_##name(V a_, V b_, V c_) { const V f = spr_##name(a_, b_, c_); const int m = spr_bad(spr_mag(f)); \
     if (!m) return f; \
     const u128 a = spr_u(a_), b = spr_u(b_), c = spr_u(c_); u128 r = spr_u(f); \
     for (int i = 0; i < 4; i++) if (m >> i & 1) { const uint32_t x = a._u32[i], y = b._u32[i], z = c._u32[i]; r._u32[i] = (expr); } return spr_v(r); }
-#define SPR_XC(name, expr) SPR_COLD V spr_x_##name(V a_, V b_) { const int m = spr_badc(spr_max(spr_mag(a_), spr_mag(b_))); const V f = spr_##name(a_, b_); \
+#define SPR_XC(name, expr) SPR_XCOLD V spr_x_##name(V a_, V b_) { const int m = spr_badc(spr_max(spr_mag(a_), spr_mag(b_))); const V f = spr_##name(a_, b_); \
     if (!m) return f; \
     const u128 a = spr_u(a_), b = spr_u(b_); u128 r = spr_u(f); \
     for (int i = 0; i < 4; i++) if (m >> i & 1) { const uint32_t x = a._u32[i], y = b._u32[i]; r._u32[i] = (expr); } return spr_v(r); }

@@ -2299,4 +2299,38 @@ static inline __attribute__((always_inline)) u128 spu_rdch_inl(spu_context* ctx,
 #define spu_rdch(c, ch)    spu_rdch_inl((c), (ch))
 #endif
 
+/* SPU_HELPERS_V2: the always-inlined NEON forms of spu_helpers_v2.h under the spu_* names (on by default on Android,
+ * -DSPU_HELPERS_V2 elsewhere on AArch64, -DSPU_HELPERS_V1 for the old forms). The old forms keep their own names. */
+#include "spu_helpers_v2.h"
+#if defined(SPU_HELPERS_V2_H) && defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && \
+    !defined(SPU_SCALAR_INT) && !defined(SPU_HELPERS_V1) && (defined(__ANDROID__) || defined(SPU_HELPERS_V2))
+#ifndef SPU_HELPERS_V2
+#define SPU_HELPERS_V2 1
+#endif
+#define spu_shufb    spu2_shufb
+#define spu_cbd      spu2_cbd
+#define spu_chd      spu2_chd
+#define spu_cwd      spu2_cwd
+#define spu_cdd      spu2_cdd
+#define spu_cbx      spu2_cbx
+#define spu_chx      spu2_chx
+#define spu_cwx      spu2_cwx
+#define spu_cdx      spu2_cdx
+#define spu_rotqbi   spu2_rotqbi
+#define spu_shlqbi   spu2_shlqbi
+#define spu_rotqmbi  spu2_rotqmbi
+#define spu_rotqbii  spu2_rotqbii
+#define spu_shlqbii  spu2_shlqbii
+#define spu_rotqmbii spu2_rotqmbii
+#define spu_cflts    spu2_cflts
+#define spu_cfltu    spu2_cfltu
+#define spu_csflt    spu2_csflt
+#define spu_cuflt    spu2_cuflt
+#define spu_fi       spu2_fi
+#define spu_frest    spu2_frest
+#define spu_frsqest  spu2_frsqest
+#else
+#undef SPU_HELPERS_V2
+#endif
+
 #endif /* SPU_HELPERS_H */
