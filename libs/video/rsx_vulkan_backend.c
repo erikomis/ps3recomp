@@ -1085,6 +1085,7 @@ static unsigned s_pp_fb_drops, s_pp_inflight_waits, s_pp_slot_waits, s_pp_sync_w
 /* VK_PRESENT_PROF: what was full when a draw ended the batch (vk_eng_draw):
  * vertex ring, index ring, uniform ring, no descriptor set. */
 static unsigned s_pp_full[4];
+static unsigned long long s_ubp_blocks, s_ubp_bytes;   /* VK_EB_UB_PACK: blocks placed, ring bytes they advanced */
 static u32 vk_eb_ring_mb(int which);   /* the batch rings' sizes in MB (VK_EB_*_MB) */
 static double s_pp_fence_ms;            /* walker time blocked on submit_and_wait fences */
 /* VK_PRESENT_PROF: render passes. On a tiled GPU every pass that begins with
@@ -3232,6 +3233,11 @@ static void vk_pp_note(void)
            "descriptor set %.2f (rings %u/%u/%u MB)\n",
            (double)s_pp_full[0] / s_pp_n, (double)s_pp_full[1] / s_pp_n, (double)s_pp_full[2] / s_pp_n,
            (double)s_pp_full[3] / s_pp_n, vk_eb_ring_mb(0), vk_eb_ring_mb(1), vk_eb_ring_mb(2));
+    if (s_ubp_blocks) {
+        VK_LOG("present profile: packed uniform ring: %.0f blocks a frame, %.0f ring bytes a block\n",
+               (double)s_ubp_blocks / s_pp_n, (double)s_ubp_bytes / (double)s_ubp_blocks);
+        s_ubp_blocks = s_ubp_bytes = 0;
+    }
     {
         char buf[256]; int o = 0;
         for (int i = 0; i < 16 && s_pp_sites[i].line && o < 200; i++)
@@ -7130,6 +7136,76 @@ static struct {
     unsigned long long draws, flushes;
 } s_eb = { .on = -1 };
 
+/* ---- inf2_work/rsxcpu: the walker and the GPU side by side -------------------
+ * A full ring is a flush, and a flush waits for the GPU (the rings rewind).
+ * Every draw took a whole vertex-constant block (8224 bytes) of the uniform
+ * ring, so the 32 MB ring filled every ~4000 draws: at inFAMOUS 2's pier that
+ * is two flushes a frame plus the one at present, and the walker sat out all
+ * of the GPU time of its own batches (12.6 ms of fence waits a frame for
+ * 11.4 ms of GPU work; tablet, VK_PRESENT_PROF). The remedy is the sub-buffer
+ * submit that exists for another reason (VK_SUB_BATCH_MAX: end and submit the
+ * command buffer every N draws WITHOUT a fence wait, rings not rewound), which
+ * needs the rings to hold a whole frame.
+ *
+ * VK_EB_UB_PACK=1 (off unless set): a draw's slice of the uniform ring is
+ *   placed so that only the bytes it WRITES are its own -- the constant rows
+ *   the program reads and the viewport rows after the last constant -- and
+ *   the never-read rest of its 8 KB block overlaps its neighbours. About
+ *   four times as many draws fit (a frame, in the 32 MB ring). The program
+ *   reads the same bytes as before: the ranged upload already leaves every
+ *   other row of the slice as it finds it.
+ * VK_SUB_AB=1 with PS3RECOMP_AB_PERIOD: the "off" half runs as the defaults
+ *   do -- no sub-buffer submits, a 32 MB uniform ring, no packing -- so one
+ *   run compares the two. The half is sampled when a batch starts empty. */
+static int s_rcb_phase = 1;
+static int vk_rcb_ab(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("VK_SUB_AB"); on = (e && *e == '1') ? 1 : 0; }
+    return on;
+}
+static void vk_rcb_sample(void) { s_rcb_phase = vk_rcb_ab() ? rsx_ab_on() : 1; }
+static int vk_ub_pack_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("VK_EB_UB_PACK"); on = (e && *e == '1') ? 1 : 0;
+                  if (on) VK_LOG("draw batching: uniform ring slices packed (VK_EB_UB_PACK)\n"); }
+    return on && s_rcb_phase;
+}
+/* The packed ring's state: everything below `c` may hold rows; `q` are the
+ * tails written ahead of it (ascending); `prev` is the last block start. */
+#define VK_UBP_Q 48u
+typedef struct { VkDeviceSize c, prev; int have_prev; u32 qh, qn; VkDeviceSize q[VK_UBP_Q]; } vk_ubp;
+static vk_ubp s_ubp;
+/* Place a block of `span` bytes of which [a, b) and, when tb, [tail_at,
+ * tail_at + tb) are written. Returns its start or (VkDeviceSize)-1 when the
+ * ring (lim) is full; *st is advanced only on success. */
+static VkDeviceSize vk_ubp_take(vk_ubp* st, VkDeviceSize lim, VkDeviceSize span, VkDeviceSize a, VkDeviceSize b,
+                                VkDeviceSize tail_at, VkDeviceSize tb, VkDeviceSize align)
+{
+    const VkDeviceSize TB = 64u;                       /* a tail's footprint (tb <= 64) */
+    if (align < TB) align = TB;
+    VkDeviceSize u = st->c > a ? (st->c - a + align - 1u) / align * align : 0u;
+    if (tb && st->have_prev && u < st->prev + align) u = st->prev + align;   /* tails strictly ascending */
+    u32 qh = st->qh, qn = st->qn;
+    if (tb && qn == VK_UBP_Q) {                        /* no room to remember another: start above them all */
+        const VkDeviceSize top = st->q[(qh + qn - 1u) % VK_UBP_Q] + TB;
+        if (u + a < top) u = (top - a + align - 1u) / align * align;
+    }
+    for (u32 i = 0; i < qn; i++) {
+        const VkDeviceSize t = st->q[(qh + i) % VK_UBP_Q];
+        if (t + TB <= u + a) continue;                 /* below the rows: dead for every later block too */
+        if (t >= u + b) break;                         /* above them, and so are the rest */
+        u = (t + TB - a + align - 1u) / align * align; /* in the way: the rows go above it */
+    }
+    if (u + span > lim) return (VkDeviceSize)-1;
+    while (qn && st->q[qh] + TB <= u + a) { qh = (qh + 1u) % VK_UBP_Q; qn--; }
+    if (tb) { st->q[(qh + qn) % VK_UBP_Q] = u + tail_at; qn++; st->prev = u; st->have_prev = 1; }
+    st->qh = qh; st->qn = qn;
+    st->c = u + b;
+    return u;
+}
+
 /* Persistent descriptor-set cache (VK_DESC_CACHE, default on, !s_ebs_on):
  * UBO bindings use UNIFORM_BUFFER_DYNAMIC so sets depend only on the bound
  * texture image views and samplers. Pre-allocated pools for both non-cube
@@ -7607,6 +7683,7 @@ static void vk_eng_flush_at(int line)
         s_eb.pool = s_ebs[s_ebs_cur].pool;
         s_eb.vb_head = s_eb.ib_head = s_eb.ub_head = s_eb.sb_head = 0;
         s_eb.have_uvs = s_eb.have_ups = 0;
+        memset(&s_ubp, 0, sizeof s_ubp);
         pvkResetDescriptorPool(s_vk.device, s_eb.pool, 0);
         s_eb.sets = 0;
     } else {
@@ -7614,6 +7691,8 @@ static void vk_eng_flush_at(int line)
     if (s_eb.sub_n) { s_eb.sub_idx = 0; s_eb.sub_draws = 0; s_vk.cmd = s_eb.sub_cmds[0]; }
     s_eb.vb_head = s_eb.ib_head = s_eb.ub_head = s_eb.sb_head = 0;
     s_eb.have_uvs = s_eb.have_ups = 0;
+    memset(&s_ubp, 0, sizeof s_ubp);
+    vk_rcb_sample();                /* VK_SUB_AB: the batch is empty, the half may change */
     if (s_dc.need_reset) vk_dc_reset_all();
     if (s_eb.sets) { pvkResetDescriptorPool(s_vk.device, s_eb.pool, 0); s_eb.sets = 0; }
     }
@@ -8037,13 +8116,17 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
      * last draw (a barrier, a copy, a clear) has closed the pass: split here,
      * before this draw takes anything, instead of in the middle of a pass. The
      * commands and their order are the same; only the buffer boundary moves. */
-    if (batched && s_eb_pending && s_eb.sub_max && s_eb.sub_draws >= s_eb.sub_max &&
+    if (batched && s_eb_pending && s_eb.sub_max && s_rcb_phase && s_eb.sub_draws >= s_eb.sub_max &&
         vk_sub_pass_align() > 1u && !(s_rp.open && s_rp.cb == s_vk.cmd))
         vk_eb_sub_submit();
     if (batched) {
         /* Keep headroom at the end of s_eb.ub so dynamicOffset + fixed UBO
-         * descriptor range never exceeds VK_EB_UB_BYTES. */
-        const VkDeviceSize ub_lim = VK_EB_UB_BYTES - 65536u;
+         * descriptor range never exceeds VK_EB_UB_BYTES. (VK_SUB_AB's off
+         * half: the default ring's size.) */
+        const VkDeviceSize ub_all = (!s_rcb_phase && VK_EB_UB_BYTES > ((VkDeviceSize)32u << 20))
+                                  ? ((VkDeviceSize)32u << 20) : VK_EB_UB_BYTES;
+        const VkDeviceSize ub_lim = ub_all - 65536u;
+        const int ub_pack = vk_ub_pack_on();
         /* Slices of the rings and a set from the cache/pool; a full one flushes
          * the batch (which empties them all) and the draw takes its slices again. */
         for (int tries = 0; tries < 2; tries++) {
@@ -8052,9 +8135,25 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
             ioff = ibytes ? vk_eb_take(&ih, VK_EB_IB_BYTES, ibytes, 16u) : 0;
             const int reuse_vs = !s_e2.vs_dirty && s_eb.have_uvs;
             const int reuse_ps = !s_e2.ps_dirty && s_eb.have_ups;
-            const VkDeviceSize uvs = reuse_vs ? s_eb.last_uvs : vk_eb_take(&uh, ub_lim, vsb, s_eb.ub_align);
-            const VkDeviceSize ups = (uvs == (VkDeviceSize)-1) ? uvs :
-                                     (reuse_ps ? s_eb.last_ups : vk_eb_take(&uh, ub_lim, psb, s_eb.ub_align));
+            VkDeviceSize uvs, ups;
+            vk_ubp ubp;
+            if (ub_pack) {
+                /* What the upload below writes of each block, and nothing else. */
+                ubp = s_ubp;
+                const VkDeviceSize tail_at = RSX_MAX_VERTEX_CONSTANTS * 16u;
+                const int ranged = s_e2.vs_ranged && (VkDeviceSize)vsb >= tail_at + s_e2.vs_tail && s_e2.vs_tail <= 64u &&
+                                   (VkDeviceSize)(s_e2.vs_first + s_e2.vs_count) * 16u <= tail_at;
+                const VkDeviceSize ra = ranged ? (VkDeviceSize)s_e2.vs_first * 16u : 0u;
+                const VkDeviceSize rb = ranged ? (VkDeviceSize)(s_e2.vs_first + s_e2.vs_count) * 16u : vsb;
+                uvs = reuse_vs ? s_eb.last_uvs
+                               : vk_ubp_take(&ubp, ub_lim, vsb, ra, rb, tail_at, ranged ? s_e2.vs_tail : 0u, s_eb.ub_align);
+                ups = (uvs == (VkDeviceSize)-1) ? uvs :
+                      (reuse_ps ? s_eb.last_ups : vk_ubp_take(&ubp, ub_lim, psb, 0u, psb, 0u, 0u, s_eb.ub_align));
+            } else {
+                uvs = reuse_vs ? s_eb.last_uvs : vk_eb_take(&uh, ub_lim, vsb, s_eb.ub_align);
+                ups = (uvs == (VkDeviceSize)-1) ? uvs :
+                      (reuse_ps ? s_eb.last_ups : vk_eb_take(&uh, ub_lim, psb, s_eb.ub_align));
+            }
             if (voff != (VkDeviceSize)-1 && ioff != (VkDeviceSize)-1 && ups != (VkDeviceSize)-1) {
                 int cached = 0;
                 set = vk_dc_get(P, s_eb.ub.buf);
@@ -8072,6 +8171,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
                 }
                 if (set) {
                     s_eb.vb_head = vh; s_eb.ib_head = ih; s_eb.ub_head = uh;
+                    if (ub_pack) { s_ubp_bytes += ubp.c - s_ubp.c; s_ubp_blocks += (!reuse_vs) + (!reuse_ps); s_ubp = ubp; }
                     if (!reuse_vs) {
                         if (s_e2.vs_ranged) {
                             u8* const dst = (u8*)s_eb.ub.ptr + uvs;
@@ -8372,7 +8472,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     s_eb.draws++;
     s_pp_rp_draws++;
     if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();
-    else if (s_eb.sub_max && ++s_eb.sub_draws >= s_eb.sub_max) {
+    else if (s_eb.sub_max && s_rcb_phase && ++s_eb.sub_draws >= s_eb.sub_max) {
         /* VK_SUB_PASS_ALIGN=N: a sub-buffer that is due while a merged pass is
          * still open waits for the pass to end by itself (see the top of the
          * batched path), for at most N times the sub-buffer size. */
