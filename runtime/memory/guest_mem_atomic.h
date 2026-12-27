@@ -22,6 +22,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>   /* getenv (PS3_GM_WIDE) */
 
 #define GM_RELAXED __ATOMIC_RELAXED
 
@@ -65,12 +66,47 @@ static inline void gm_store64(uint8_t* p, uint64_t v)
     memcpy(p, &v, 8);
 }
 
+/* PS3_GM_WIDE=1 (ARM64; default 0 = the doubleword loop only): bulk
+ * copies move 64 bytes per step with LDP/STP of Q registers. A 128-bit SIMD
+ * access that is 64-bit aligned is a pair of single-copy atomic 64-bit
+ * accesses (Arm ARM B2.2.1), so every aligned guest doubleword is still read
+ * or written whole -- the same guarantee as the loop, at a quarter of the
+ * instructions. The two doublewords of a pair, like the loop's relaxed stores,
+ * carry no order between them. The DMA copy loop was ~78% of mfc_do_transfer,
+ * 2.6% of all CPU walking the city (tablet profile). */
+#if defined(__aarch64__)
+__attribute__((weak)) int gm_wide_state = -1;
+static inline int gm_wide_on(void)
+{
+    int v = __atomic_load_n(&gm_wide_state, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char* e = getenv("PS3_GM_WIDE");
+        v = (e && e[0] == '1');
+        __atomic_store_n(&gm_wide_state, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+/* g 8-byte aligned; n >= 64 handled in 64-byte steps; returns bytes done. */
+static inline size_t gm_wide_from(uint8_t* d, const uint8_t* g, size_t n)
+{
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64)
+        __asm__ __volatile__("ldp q0, q1, [%0]\n\tldp q2, q3, [%0, #32]\n\t"
+                             "stp q0, q1, [%1]\n\tstp q2, q3, [%1, #32]"
+                             :: "r"(g + i), "r"(d + i) : "v0", "v1", "v2", "v3", "memory");
+    return i;
+}
+#endif
+
 /* guest -> host */
 static inline void gm_copy_from(void* dst, const uint8_t* g, size_t n)
 {
     uint8_t* d = (uint8_t*)dst;
     size_t i = 0;
     for (; i < n && (((uintptr_t)(g + i)) & 7u); i++) d[i] = gm_load8(g + i);
+#if defined(__aarch64__)
+    if (n - i >= 64 && gm_wide_on()) i += gm_wide_from(d + i, g + i, n - i);
+#endif
     for (; i + 8 <= n; i += 8) { uint64_t v = gm_load64(g + i); memcpy(d + i, &v, 8); }
     for (; i < n; i++) d[i] = gm_load8(g + i);
 }
@@ -81,6 +117,16 @@ static inline void gm_copy_to(uint8_t* g, const void* src, size_t n)
     const uint8_t* s = (const uint8_t*)src;
     size_t i = 0;
     for (; i < n && (((uintptr_t)(g + i)) & 7u); i++) gm_store8(g + i, s[i]);
+#if defined(__aarch64__)
+    if (n - i >= 64 && gm_wide_on()) {   /* loads from the host side, stores to the aligned guest side */
+        size_t j = 0;
+        for (; j + 64 <= n - i; j += 64)
+            __asm__ __volatile__("ldp q0, q1, [%0]\n\tldp q2, q3, [%0, #32]\n\t"
+                                 "stp q0, q1, [%1]\n\tstp q2, q3, [%1, #32]"
+                                 :: "r"(s + i + j), "r"(g + i + j) : "v0", "v1", "v2", "v3", "memory");
+        i += j;
+    }
+#endif
     for (; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, s + i, 8); gm_store64(g + i, v); }
     for (; i < n; i++) gm_store8(g + i, s[i]);
 }
