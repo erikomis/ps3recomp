@@ -2150,8 +2150,16 @@ void flow_lookup_alloc(unsigned int p) {
     else      fprintf(stderr, "[alloc-tag] garbage obj 0x%08X is in NO live alloc -> use-after-free or pool/untracked\n", p);
 }
 
-/* Cross-fragment trampoline pointer (matches the lifted header's TLS decl). */
+/* Cross-fragment trampoline pointer (matches the lifted header's TLS decl).
+ * PPU_TRAMP_CTX builds (the lifted sources #define g_trampoline_fn to the
+ * context's tramp_fn) keep it in the context instead; this stays defined for
+ * lifted code built the old way and for the tests. */
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*) = nullptr;
+#ifdef PPU_TRAMP_CTX
+#  define PPU_TRAMP(c) ((c)->tramp_fn)
+#else
+#  define PPU_TRAMP(c) g_trampoline_fn
+#endif
 
 /* Per-thread active guest context, for the crash handler to report the guest PC
  * (ctx->pc, updated by lifted code at block boundaries) of a host AV. */
@@ -2923,9 +2931,9 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
         if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
         g_vcall_sp++;
         fn(ctx);
-        while (g_trampoline_fn) {
-            void (*tf)(void*) = g_trampoline_fn;
-            g_trampoline_fn = 0;
+        while (PPU_TRAMP(ctx)) {
+            void (*tf)(void*) = PPU_TRAMP(ctx);
+            PPU_TRAMP(ctx) = 0;
             if (_tf) ctx->gpr[2] = _toc0;
             tf(ctx);
         }
@@ -3856,7 +3864,7 @@ static void ppu_thread_entry_trampoline(ppu_context* ctx)
     }
     g_active_ctx = ctx;
     fn(ctx);
-    while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(ctx); }
+    while (PPU_TRAMP(ctx)) { void (*tf)(void*) = PPU_TRAMP(ctx); PPU_TRAMP(ctx) = 0; tf(ctx); }
 }
 
 /* Install that trampoline without going through ppu_run().
@@ -3958,7 +3966,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
 #endif
     g_active_ctx = &ctx;
     fn(&ctx);
-    while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(&ctx); }
+    while (PPU_TRAMP(&ctx)) { void (*tf)(void*) = PPU_TRAMP(&ctx); PPU_TRAMP(&ctx) = 0; tf(&ctx); }
     g_active_ctx = saved_active;
     return ctx.gpr[3];
 }
@@ -3999,7 +4007,7 @@ extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc,
 #endif
     g_active_ctx = &ctx;
     fn(&ctx);
-    while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(&ctx); }
+    while (PPU_TRAMP(&ctx)) { void (*tf)(void*) = PPU_TRAMP(&ctx); PPU_TRAMP(&ctx) = 0; tf(&ctx); }
     g_active_ctx = saved_active;
     return ctx.gpr[3];
 }
@@ -4153,7 +4161,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
     g_active_ctx = &ctx;
     ppu_resv_register(&ctx);   /* main/entry thread: join the reservation set too */
     fn(&ctx);
-    while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(&ctx); }
+    while (PPU_TRAMP(&ctx)) { void (*tf)(void*) = PPU_TRAMP(&ctx); PPU_TRAMP(&ctx) = 0; tf(&ctx); }
     return 0;
 }
 

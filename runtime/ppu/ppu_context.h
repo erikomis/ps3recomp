@@ -99,6 +99,16 @@ typedef struct ppu_context {
     /* VRSAVE (SPR 256): software-managed; kept so mfspr returns what mtspr wrote */
     uint32_t vrsave;
 
+    /* PPU_TRAMP_CTX: the pending cross-fragment trampoline, which the lifted
+     * code used to keep in the thread-local g_trampoline_fn. Every lifted call
+     * site checks it after the call returns (DRAIN_TRAMPOLINE), and in a
+     * dlopen'ed Android library each thread-local access is a call into the
+     * dynamic TLSDESC resolver (1.7% of the PPU main thread in the resolver
+     * alone). Here it is a load off the context every lifted function already
+     * has in a register. Must stay the LAST member, matching the generated
+     * headers' copy of this struct. */
+    void (*tramp_fn)(void*);
+
 } ppu_context;
 
 /* ---------------------------------------------------------------------------
