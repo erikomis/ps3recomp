@@ -969,16 +969,27 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
          * from here goes through its stripe and breaks what we publish below. */
         RESV_DROP(ctx);
         spu_coh_reserve(ctx, ea);
+        /* PS3_COH_LOCKFREE: plain stores no longer take the stripe, so the
+         * seqlock below cannot see them. After publishing, fence and compare
+         * the line with what was read: a store the read missed either broke
+         * the published reservation (its notify comes after its own fence) or
+         * is seen here, and the line is read again (spu_coherency.c). */
+        const int coh_lf = spu_coh_lockfree() > 0;
         { unsigned tries = 0;
           for (;;) {
             if (++tries > 64) {
                 /* Writers keep the stripe busy: read under it instead. */
                 llm = ll_mask_for(ctx, ea);
                 spu_lockline_lock_mask(llm);
-                gm_copy_from(ls, mem, MFC_ATOMIC_LINE);
-                llar_unch = 0;                 /* writers are busy on it: not an idle poll */
-                memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);
-                RESV_SET(ctx, ea, 1);
+                for (unsigned k = 0; ; k++) {
+                    gm_copy_from(ls, mem, MFC_ATOMIC_LINE);
+                    llar_unch = 0;                 /* writers are busy on it: not an idle poll */
+                    memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);
+                    RESV_SET(ctx, ea, 1);
+                    if (!coh_lf || k >= 64) break;
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    if (gm_equal(mem, ls, MFC_ATOMIC_LINE)) break;
+                }
                 spu_lockline_unlock_mask(llm);
                 break;
             }
@@ -1024,6 +1035,16 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
              * reservation and broke it (an event, as on hardware: it wrote
              * after this GETLLAR) or came before the publish and did not: then
              * the snapshot may be stale and unannounced, so read again. */
+#ifndef SPU_COH_LF_TEST_NO_REREAD   /* tests/test_coh_lockfree.c's negative control */
+            if (coh_lf) {
+                /* Read again even when the reservation is already gone: the
+                 * copy may be torn, and an SPU must not compute on a line
+                 * that never existed. The event the store raised stays
+                 * pending, as after a second GETLLAR on the Cell. */
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                if (!gm_equal(mem, ls, MFC_ATOMIC_LINE)) continue;
+            }
+#endif
             if (spu_lockline_read_valid(ea, q) || !RESV_VALID(ctx)) break;
           } }
         /* MFC_RdAtomicStat after a GETLLAR reads 4 (GETLLAR complete), not 0:
@@ -1116,11 +1137,20 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
           if (b && (ea & ~127u) == (b & ~127u)) g_spu_putllc_sync_hit++; }
         llm = ll_mask_for(ctx, ea);
         spu_lockline_lock_mask(llm);
-        if (RESV_VALID(ctx) && RESV_EA(ctx) == ea &&
-            gm_equal(mem, ctx->resv_line, MFC_ATOMIC_LINE)) {
+        int putllc_ok = RESV_VALID(ctx) && RESV_EA(ctx) == ea &&
+                        gm_equal(mem, ctx->resv_line, MFC_ATOMIC_LINE);
+        if (putllc_ok) {
             { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
               spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
-            gm_copy_to(mem, ls, MFC_ATOMIC_LINE);      /* commit local store */
+            /* commit local store. PS3_COH_LOCKFREE: plain stores hold no
+             * stripe, so only the changed 16-byte parts are written, each by
+             * a compare-and-swap that cannot drop a store landing after the
+             * compare above; one that moved the first changed part fails the
+             * PUTLLC with nothing written (spu_ll_commit_merge). */
+            if (spu_coh_lockfree() > 0) putllc_ok = spu_ll_commit_merge(mem, ctx->resv_line, ls);
+            else gm_copy_to(mem, ls, MFC_ATOMIC_LINE);
+        }
+        if (putllc_ok) {
             /* A committing PUTLLC is a line write like any other, so every
              * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
              * Silent, this is the same lost update the PPU half was added to
@@ -1480,7 +1510,8 @@ static void spu_ft_wait_span(spu_context* ctx, uint32_t channel, uint64_t t0)
  * SPU_CH_POLL_MS (default 10 ms) later. Never a hang, but dead time on a
  * hand-off. (Found in the inFAMOUS 1 port; same code here.)
  *
- *  SPU_CH_GENWAIT=1  (not Windows; default 0) sample the CV generation BEFORE
+ *  SPU_CH_GENWAIT=1  (not Windows; default 0, or 1 with PS3_COH_LOCKFREE
+ *                    on) sample the CV generation BEFORE
  *                    testing the predicate and sleep only while it is still
  *                    that one. A notifier makes the predicate true and THEN
  *                    bumps the generation under the CV's mutex: either the
@@ -1504,7 +1535,11 @@ static void spu_chw_knobs(void)
     if (e && *e) { long v = atol(e); s_chw_poll_ms = (unsigned)(v < 1 ? 1 : v > 1000 ? 1000 : v); }
     e = getenv("SPU_CH_GENWAIT_STAT"); s_chw_stat = e && atoi(e) > 0;
     e = getenv("SPU_CH_GENWAIT");
-    const int g = e && atoi(e) > 0;
+    /* Unset: on with PS3_COH_LOCKFREE. A stripe-less plain store notifies at
+     * once, so it lands in the legacy park's window between test and sleep
+     * far more often than a store that first waited for its stripe did (a
+     * ping-pong test lost about 1 wake in 400 to the 10 ms re-poll). */
+    const int g = e ? atoi(e) > 0 : spu_coh_lockfree() > 0;
     if (g || s_chw_poll_ms != 10)
         fprintf(stderr, "[spu-chwait] genwait=%d poll_ms=%u\n", g, s_chw_poll_ms);
     __atomic_store_n(&s_chw_genwait, g, __ATOMIC_RELEASE);   /* last: a racing init writes the same values */

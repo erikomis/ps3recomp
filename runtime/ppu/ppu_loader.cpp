@@ -796,6 +796,8 @@ extern "C" void spu_lockline_unlock_mask(uint64_t mask);
 extern "C" uint32_t spu_coh_ppu_held_line(void);
 extern "C" void spu_coh_notify_write(uint32_t addr);
 extern "C" void spu_coh_notify_write_from_ppu(uint32_t addr);
+extern "C" void spu_coh_store_reserved(uint8_t* host, uint32_t ea, const void* src, uint32_t n);
+extern "C" void spu_coh_stored_reserved(uint32_t ea, uint32_t n);
 extern "C" void spu_coh_ppu_reserve(uint32_t ea);
 extern "C" int  spu_coh_ppu_holds(uint32_t ea);
 extern "C" void spu_coh_ppu_drop(void);
@@ -1607,25 +1609,19 @@ static PPU_THREAD_LOCAL int      g_vcall_sp = 0;
 
 /* Every guest store commits through this: on a line no SPU has reserved (all of
  * them, until SPU code runs) it is the plain memcpy it replaced. */
+/* A reserved line: spu_coh_store_reserved stores under the stripe, or with
+ * PS3_COH_LOCKFREE stores and notifies without it (spu_coherency.c). */
 #define VM_WRITE_COH(a, src, n)                                               \
     do {                                                                      \
         const uint32_t _ca = (uint32_t)(a);                                  \
         if (spu_coh_is_reserved(_ca)) {                                        \
-            const uint64_t _llm = spu_lockline_mask_range(_ca, (uint32_t)(n)); \
-            spu_lockline_lock_mask(_llm);                                     \
-            gm_store_bytes(vm_base + _ca, (src), (n));                           \
-            spu_coh_notify_write_from_ppu(_ca);                               \
-            spu_lockline_unlock_mask(_llm);                                   \
+            spu_coh_store_reserved(vm_base + _ca, _ca, (src), (uint32_t)(n));  \
         } else {                                                              \
             gm_store_bytes(vm_base + _ca, (src), (n));                           \
             /* store, then re-check: see spu_coh_reserve */                  \
             __atomic_signal_fence(__ATOMIC_SEQ_CST);                          \
-            if (spu_coh_is_reserved(_ca)) {                                    \
-                const uint64_t _llm = spu_lockline_mask_range(_ca, (uint32_t)(n)); \
-                spu_lockline_lock_mask(_llm);                                 \
-                spu_coh_notify_write_from_ppu(_ca);                           \
-                spu_lockline_unlock_mask(_llm);                               \
-            }                                                                 \
+            if (spu_coh_is_reserved(_ca))                                      \
+                spu_coh_stored_reserved(_ca, (uint32_t)(n));                  \
         }                                                                     \
     } while (0)
 
@@ -2065,20 +2061,16 @@ static inline void barrier_watch_hit(uint32_t a, uint32_t v, int width, void* ra
  * the same two branches VM_WRITE_COH takes for a line an SPU has reserved. The
  * inline path does the plain store itself and only calls here when the line's
  * bit is set, before (locked store) or after (notify) the store. */
+/* PS3_COH_LOCKFREE=1: neither takes the line's stripe any more;
+ * the store is made, fenced and the line's reservations broken, and an SPU
+ * PUTLLC commits so that it cannot write over it (spu_coherency.c). */
 extern "C" void vm_store_coh_locked(uint32_t ea, const void* src, uint32_t n)
 {
-    const uint64_t m = spu_lockline_mask_range(ea, n);
-    spu_lockline_lock_mask(m);
-    gm_store_bytes(vm_base + ea, src, n);
-    spu_coh_notify_write_from_ppu(ea);
-    spu_lockline_unlock_mask(m);
+    spu_coh_store_reserved(vm_base + ea, ea, src, n);
 }
 extern "C" void vm_store_coh_after(uint32_t ea, uint32_t n)
 {
-    const uint64_t m = spu_lockline_mask_range(ea, n);
-    spu_lockline_lock_mask(m);
-    spu_coh_notify_write_from_ppu(ea);
-    spu_lockline_unlock_mask(m);
+    spu_coh_stored_reserved(ea, n);
 }
 
 /* See the note on the forward declaration above ppu_stwcx32. */

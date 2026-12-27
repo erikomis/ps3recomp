@@ -67,6 +67,53 @@ void     spu_lockline_unlock_mask(uint64_t mask);
 uint32_t spu_lockline_read_begin(uint32_t ea);
 int      spu_lockline_read_valid(uint32_t ea, uint32_t seq);
 
+/* PS3_COH_LOCKFREE (read once; default 0; 1 and 2 only on POSIX ARM64 with
+ * clang and on x86-64, always 0 elsewhere): plain stores into a reserved line
+ * take no stripe.
+ *   0  every writer of a reserved line holds its stripe (the old contract);
+ *   1  a PPU plain store (the lifted code's inline stores, vm_write*) stores,
+ *      fences and breaks the reservations on the line without the stripe;
+ *   2  as 1, and SPU DMA PUTs into reserved lines too.
+ * What keeps that safe (spu_coherency.c, "Lock-free plain stores"):
+ *  - a PUTLLC commits only the 16-byte parts it changes, each with a 128-bit
+ *    compare-and-swap against its snapshot (spu_ll_commit_merge). A plain
+ *    store that lands between the PUTLLC's compare and its write is never
+ *    overwritten: before anything was written the PUTLLC fails, after that
+ *    the bytes the store changed are kept;
+ *  - a GETLLAR re-reads the line after publishing its reservation and reads
+ *    again if a plain store slipped in (store, fence, look at reservations on
+ *    one side; publish, fence, re-read on the other: one of them sees the
+ *    other), so the snapshot is one the line really held and a store after
+ *    it still breaks the reservation and wakes the SPU;
+ *  - PUTLLC, PUTLLUC, PPU stwcx. and the context registry keep their stripes. */
+extern int g_spu_coh_lockfree;            /* -1 until read */
+int  spu_coh_lockfree_init(void);         /* reads PS3_COH_LOCKFREE once, returns the mode */
+static inline int spu_coh_lockfree(void)
+{
+    const int v = __atomic_load_n(&g_spu_coh_lockfree, __ATOMIC_RELAXED);
+    return __builtin_expect(v >= 0, 1) ? v : spu_coh_lockfree_init();
+}
+/* A PPU store of n bytes (host = the guest address's host pointer) to a line
+ * marked reserved: under the stripe and notified (mode 0), or stored, fenced
+ * and notified without it. */
+void spu_coh_store_reserved(uint8_t* host, uint32_t ea, const void* src, uint32_t n);
+/* A PPU store to [ea, ea+n), already made, found its line marked on the
+ * re-check after the store: notify (under the stripe in mode 0). */
+void spu_coh_stored_reserved(uint32_t ea, uint32_t n);
+/* An SPU DMA PUT to [ea, ea+n), already made: notify every reserved line of
+ * the span except `self`'s own reservation, without a stripe. Mode 2 only. */
+void spu_coh_dma_stored_lockfree(uint32_t ea, uint32_t n, const void* self);
+/* The PUTLLC commit for the lock-free modes: write the 16-byte parts of the
+ * 128-byte line at `mem` (16-byte aligned) where `src` differs from `snap`,
+ * each by one 128-bit compare-and-swap. Returns 0 (nothing written) if the
+ * first changed part no longer holds its snapshot, 1 when every changed part
+ * is written; a later part that moved keeps the bytes the other store changed.
+ * The caller holds the line's stripe and has compared the line to `snap`. */
+int  spu_ll_commit_merge(uint8_t* mem, const uint8_t* snap, const uint8_t* src);
+/* How often a plain store moved the first changed part (the PUTLLC failed),
+ * and how many merge retries a later part took (its bytes were kept). */
+extern unsigned long g_spu_ll_commit_moved, g_spu_ll_commit_merged;
+
 /* Mark `ea`'s 128-byte line as SPU-reserved and remember `ctx` as a possible
  * reservation holder. Called from the SPU's GETLLAR with the lock held.
  *

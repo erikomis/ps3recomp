@@ -792,6 +792,9 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
             extern void spu_lockline_lock_mask(uint64_t);
             extern void spu_lockline_unlock_mask(uint64_t);
             extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
+            extern int  g_spu_coh_lockfree;
+            extern int  spu_coh_lockfree_init(void);
+            extern void spu_coh_dma_stored_lockfree(uint32_t, uint32_t, const void*);
             if (__builtin_expect(diag_c, 0))
                 spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
             uint32_t a0 = (uint32_t)ea & ~127u;
@@ -807,7 +810,18 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
             { extern int (*g_spu_put_order_hook)(uint32_t, uint32_t, const uint8_t*, uint32_t*, int);
               int (*oh)(uint32_t, uint32_t, const uint8_t*, uint32_t*, int) = g_spu_put_order_hook;
               if (oh) n_last = oh((uint32_t)ea, size, (const uint8_t*)ls_ptr, last_offs, 8); }
-            if (span_reserved) {
+            /* PS3_COH_LOCKFREE=2: a PUT takes no stripe either. It copies,
+             * fences and breaks the reservations (spu_coherency.c): a peer's
+             * PUTLLC commit keeps every byte this changed, and a GETLLAR that
+             * overlaps the copy reads again, so it still never sees a line
+             * half-written. */
+            int coh_lf = __atomic_load_n(&g_spu_coh_lockfree, __ATOMIC_RELAXED);
+            if (__builtin_expect(coh_lf < 0, 0)) coh_lf = spu_coh_lockfree_init();
+            if (coh_lf >= 2 && span_reserved) {
+                if (n_last) gm_copy_to_words_last((uint8_t*)ea_ptr, ls_ptr, size, last_offs, n_last);
+                else gm_copy_to((uint8_t*)ea_ptr, ls_ptr, size);
+                spu_coh_dma_stored_lockfree((uint32_t)ea, size, spu);
+            } else if (span_reserved) {
                 /* Every line of the span, so no line is seen half-written: a
                  * 128-byte line is written whole on Cell (mcx X8b). */
                 const uint64_t llm = spu_lockline_mask_range((uint32_t)ea, size);

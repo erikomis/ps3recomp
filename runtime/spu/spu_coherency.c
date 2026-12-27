@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include "spu_coherency.h"
+#include "../memory/guest_mem_atomic.h"   /* gm_store_bytes, gm_copy_to */
+#include <string.h>
 #ifndef _WIN32
 #include "../platform/ps3_execinfo.h"
 #include <dlfcn.h>
@@ -386,6 +388,13 @@ static __declspec(thread) int t_ppu_slot = -1;
 #else
 static __thread int t_ppu_slot = -1;
 #endif
+/* PS3_COH_LOCKFREE: a thread notifying without a stripe raises its slot's
+ * flag around its walk of s_coh_ctxs, so spu_coh_unregister can wait until no
+ * such walk still holds a pointer it has cleared (coh_hz_wait). Flags sit
+ * 128 bytes apart, so no two share a host line: the main PPU thread writes
+ * its own on every such store. */
+static struct { uint32_t busy; char pad[124]; } s_coh_hz[SPU_COH_MAX_PPU];
+static void coh_hz_wait(void);
 
 static void ppu_resv_clear(uint32_t line, int except)
 {
@@ -399,22 +408,30 @@ static void ppu_resv_clear(uint32_t line, int except)
     }
 }
 
+/* Claim this thread's slot (shared by its lwarx record and, in the lock-free
+ * modes, its notifier flag s_coh_hz): -1 when all are taken. */
+static int ppu_slot_claim(void)
+{
+    for (int i = 0; i < SPU_COH_MAX_PPU; i++) {
+        uint32_t z = 0;
+        if (__atomic_compare_exchange_n(&s_ppu_resv[i].used, &z, 1u, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            t_ppu_slot = i;
+            int hi = __atomic_load_n(&s_ppu_resv_hi, __ATOMIC_RELAXED);
+            while (hi < i + 1 &&
+                   !__atomic_compare_exchange_n(&s_ppu_resv_hi, &hi, i + 1, 0,
+                                                __ATOMIC_RELEASE, __ATOMIC_RELAXED)) { }
+            return i;
+        }
+    }
+    return -1;
+}
+
 void spu_coh_ppu_reserve(uint32_t ea)
 {
     coh_mark_line(ea);
     if (t_ppu_slot < 0) {
-        for (int i = 0; i < SPU_COH_MAX_PPU; i++) {
-            uint32_t z = 0;
-            if (__atomic_compare_exchange_n(&s_ppu_resv[i].used, &z, 1u, 0,
-                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                t_ppu_slot = i;
-                int hi = __atomic_load_n(&s_ppu_resv_hi, __ATOMIC_RELAXED);
-                while (hi < i + 1 &&
-                       !__atomic_compare_exchange_n(&s_ppu_resv_hi, &hi, i + 1, 0,
-                                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED)) { }
-                break;
-            }
-        }
+        (void)ppu_slot_claim();
         if (t_ppu_slot < 0) {
             static int warned;
             if (!warned++) fprintf(stderr, "[spu-coh] more than %d PPU threads hold reservations\n",
@@ -522,6 +539,7 @@ void spu_coh_unregister(spu_context* ctx)
         if (__atomic_load_n(&s_coh_ctxs[i], __ATOMIC_RELAXED) == ctx)
             __atomic_store_n(&s_coh_ctxs[i], NULL, __ATOMIC_RELEASE);
     spu_lockline_unlock();
+    coh_hz_wait();   /* and the notifiers that hold no stripe (PS3_COH_LOCKFREE) */
 }
 
 /* Drop every registered context that lies in [lo, hi) -- a host thread's
@@ -544,6 +562,7 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
         }
     }
     spu_lockline_unlock();
+    coh_hz_wait();
 }
 
 int spu_coh_is_reserved(uint32_t addr)
@@ -725,6 +744,239 @@ static void notify_spus(uint32_t line)
              * straggling store costs latency and not the wakeup itself. */
             spu_ch_wake(c);
         }
+    }
+}
+
+/* ===========================================================================
+ * Lock-free plain stores (PS3_COH_LOCKFREE, spu_coherency.h)
+ *
+ * Every store to a line some SPU had ever reserved used to take the line's
+ * stripe, so a PPU byte store to the SPURS control line queued behind the six
+ * kernels' PUTLLCs on it -- and behind any of them the host had preempted
+ * while it held the stripe (inFAMOUS 2 on a tablet: 4.6% of the main PPU
+ * thread in spu_lockline_lock_mask, 42% of that from cellSpursReadyCountStore).
+ * The stripe did two jobs for a plain store, and both are done here without it:
+ *
+ * 1. A store must not be lost inside a PUTLLC's compare-and-commit. The commit
+ *    (spu_ll_commit_merge) writes only the 16-byte parts the SPU changed, each
+ *    with a compare-and-swap against the reservation snapshot. If a plain
+ *    store moved the first changed part, nothing is written and the PUTLLC
+ *    fails, exactly as on the Cell (the store came first and took the
+ *    reservation). If it moved a later part, the parts before are already
+ *    out; the store is then treated as later than the PUTLLC: every byte it
+ *    changed is kept and the PUTLLC's bytes fill the rest. Parts the PUTLLC
+ *    leaves alone are never written, so stores into them always stay.
+ *    Each part is one 16-byte single-copy-atomic write, never smaller.
+ * 2. A store after a GETLLAR must cost the SPU its reservation and wake it.
+ *    The store is made, then a full fence, then the reservations on the line
+ *    are broken (spu_resv_break, a CAS) and their SPUs woken. The GETLLAR
+ *    publishes its reservation, fences, and compares the line with what it
+ *    read (spu_channels.c). One of the two sees the other: either the store
+ *    breaks the published reservation (the SPU gets SPU_EVENT_LR, as for any
+ *    store after a GETLLAR) or the GETLLAR sees the store and reads again.
+ *    The second read also makes the snapshot a state the line really held:
+ *    two reads with a fence between that agree, give or take a store that
+ *    puts back the very bytes it replaced.
+ *
+ * What remains different from the Cell (the races K2XPC ships with, see the
+ * coh_lockfree README): a store of the bytes already there does not break a
+ * reservation taken during the store; a plain store and a PUTLLC that change
+ * the same bytes in the same instant end with the store's bytes even though
+ * the PUTLLC also succeeded; PPU plain loads see a PUTLLC land 16 bytes at a
+ * time (as before, when it was 8). PUTLLC against PUTLLC, PUTLLUC, stwcx. and
+ * the GETLLAR seqlock are untouched: they still hold the stripe.
+ *
+ * The registry walk of a stripe-less notifier is fenced by a per-thread flag
+ * (s_coh_hz) instead of the stripe: spu_coh_unregister clears the pointer,
+ * fences, and waits until every raised flag drops (coh_hz_wait).
+ * ===========================================================================*/
+/* ARM64 needs clang (it inlines the 16-byte CAS as CASPAL / LDAXP-STLXP; GCC
+ * would call libatomic), x86-64 uses cmpxchg16b directly. */
+#if !defined(_WIN32) && (((defined(__aarch64__) || defined(__arm64__)) && defined(__clang__)) || defined(__x86_64__))
+#define SPU_COH_LF_AVAILABLE 1
+#else
+#define SPU_COH_LF_AVAILABLE 0     /* no 16-byte CAS we rely on here: the old path */
+#endif
+
+int g_spu_coh_lockfree = -1;
+
+int spu_coh_lockfree_init(void)
+{
+    int v = 0;
+#if SPU_COH_LF_AVAILABLE
+    const char* e = getenv("PS3_COH_LOCKFREE");
+    v = (e && e[0] >= '0' && e[0] <= '2') ? e[0] - '0' : 0;
+#endif
+    int unset = -1;
+    if (__atomic_compare_exchange_n(&g_spu_coh_lockfree, &unset, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        fprintf(stderr, "[spu-coh] PS3_COH_LOCKFREE=%d%s\n", v,
+                SPU_COH_LF_AVAILABLE ? "" : " (not available on this target)");
+    return __atomic_load_n(&g_spu_coh_lockfree, __ATOMIC_ACQUIRE);
+}
+
+/* Wait out every stripe-less notifier that may still hold a registry pointer
+ * cleared before this call. Pairs with the fence in coh_lf_notify: either its
+ * walk loads the NULL, or this sees its flag raised. Called without stripes,
+ * so a notifier blocked in spu_ch_wake cannot wait on us. */
+static void coh_hz_wait(void)
+{
+    if (spu_coh_lockfree() <= 0) return;
+#ifdef SPU_COH_LF_TEST_NO_HZWAIT   /* tests/test_coh_lockfree.c's negative control (with ASan) */
+    return;
+#endif
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    const int hi = __atomic_load_n(&s_ppu_resv_hi, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < hi; i++) {
+        unsigned spins = 0;
+        while (__atomic_load_n(&s_coh_hz[i].busy, __ATOMIC_ACQUIRE)) {
+            if (++spins < 1024) {
+#if defined(__aarch64__) || defined(__arm64__)
+                __asm__ __volatile__("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#endif
+            } else {
+                spins = 0;
+#ifndef _WIN32
+                sched_yield();
+#endif
+            }
+        }
+    }
+}
+
+#if SPU_COH_LF_AVAILABLE
+/* 16-byte compare-and-swap; on failure `cur` receives what memory held
+ * (read single-copy atomically). ARM64: CASPAL with LSE, else LDAXP/STLXP. */
+static inline int coh_cas128(uint8_t* p, uint64_t cur[2], const uint64_t nv[2])
+{
+#if defined(__x86_64__)
+    unsigned char ok;
+    __asm__ __volatile__("lock cmpxchg16b %1\n\tsete %0"
+                         : "=q"(ok), "+m"(*(volatile uint64_t(*)[2])p), "+a"(cur[0]), "+d"(cur[1])
+                         : "b"(nv[0]), "c"(nv[1])
+                         : "memory", "cc");
+    return ok;
+#else
+    unsigned __int128 e, n;
+    memcpy(&e, cur, 16); memcpy(&n, nv, 16);
+    const int ok = __atomic_compare_exchange_n((unsigned __int128*)(void*)p, &e, n, 0,
+                                               __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    if (!ok) memcpy(cur, &e, 16);
+    return ok;
+#endif
+}
+
+/* 0xFF in every byte of x that is non-zero. */
+static inline uint64_t coh_bytes_nz(uint64_t x)
+{
+    const uint64_t lo7 = 0x7F7F7F7F7F7F7F7Full;
+    const uint64_t t = (((x & lo7) + lo7) | x) & ~lo7;
+    return (t >> 7) * 0xFFu;
+}
+#endif
+
+unsigned long g_spu_ll_commit_moved, g_spu_ll_commit_merged;   /* slow paths taken (diagnostics, tests) */
+
+int spu_ll_commit_merge(uint8_t* mem, const uint8_t* snap, const uint8_t* src)
+{
+#if SPU_COH_LF_AVAILABLE && !defined(SPU_COH_LF_TEST_BROKEN_COMMIT)   /* tests/test_coh_lockfree.c's negative control */
+    int wrote = 0;
+    for (int i = 0; i < 128; i += 16) {
+        uint64_t o[2], nv[2], sv[2];
+        memcpy(o, snap + i, 16); memcpy(sv, src + i, 16);
+        if (o[0] == sv[0] && o[1] == sv[1]) continue;      /* unchanged: never written */
+        uint64_t cur[2] = { o[0], o[1] };
+        nv[0] = sv[0]; nv[1] = sv[1];
+        while (!coh_cas128(mem + i, cur, nv)) {
+            if (!wrote) {               /* a store came first: the PUTLLC fails, nothing written */
+                __atomic_fetch_add(&g_spu_ll_commit_moved, 1ul, __ATOMIC_RELAXED);
+                return 0;
+            }
+            /* A plain store landed after the compare: its bytes stay. */
+            __atomic_fetch_add(&g_spu_ll_commit_merged, 1ul, __ATOMIC_RELAXED);
+            for (int w = 0; w < 2; w++) {
+                const uint64_t keep = coh_bytes_nz(cur[w] ^ o[w]);
+                nv[w] = (cur[w] & keep) | (sv[w] & ~keep);
+            }
+        }
+        wrote = 1;
+    }
+    return 1;
+#else
+    (void)snap;
+    gm_copy_to(mem, src, 128);
+    return 1;
+#endif
+}
+
+/* The notify half of a stripe-less store to [ea, ea+n) by the calling thread
+ * (`self` = the writing SPU for a DMA PUT, NULL for a PPU store). The store
+ * itself is already made. Returns 0 if this thread has no slot (more threads
+ * than SPU_COH_MAX_PPU): the caller then notifies under the stripe. */
+static int coh_lf_notify(uint32_t ea, uint32_t n, const void* self)
+{
+    int s = t_ppu_slot;
+    if (__builtin_expect(s < 0, 0) && (s = ppu_slot_claim()) < 0) return 0;
+    __atomic_store_n(&s_coh_hz[s].busy, 1u, __ATOMIC_RELAXED);
+    /* The store (and the flag) before every reservation and registry load
+     * below: the Dekker pair of the GETLLAR's publish-fence-reread. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    const uint32_t first = ea & ~127u, last = (uint32_t)(ea + (n ? n - 1u : 0u)) & ~127u;
+    for (uint32_t line = first; ; line += 128u) {
+        if (spu_coh_is_reserved(line)) {
+            if (self) spu_coh_notify_write_except(line, self);   /* an SPU's own reservation stays */
+            else {
+                lw_note(line, 128);
+                ppu_resv_clear(line, s);                          /* this PPU thread's own stays */
+                notify_spus(line);
+            }
+        }
+        if (line == last) break;
+    }
+    __atomic_store_n(&s_coh_hz[s].busy, 0u, __ATOMIC_RELEASE);
+    return 1;
+}
+
+void spu_coh_store_reserved(uint8_t* host, uint32_t ea, const void* src, uint32_t n)
+{
+    if (spu_coh_lockfree() > 0) {
+        gm_store_bytes(host, src, n);
+        if (coh_lf_notify(ea, n, NULL)) return;
+        const uint64_t m = spu_lockline_mask_range(ea, n);   /* no slot: notify the old way */
+        spu_lockline_lock_mask(m);
+        spu_coh_notify_write_from_ppu(ea);
+        spu_lockline_unlock_mask(m);
+        return;
+    }
+    const uint64_t m = spu_lockline_mask_range(ea, n);
+    spu_lockline_lock_mask(m);
+    gm_store_bytes(host, src, n);
+    spu_coh_notify_write_from_ppu(ea);
+    spu_lockline_unlock_mask(m);
+}
+
+void spu_coh_stored_reserved(uint32_t ea, uint32_t n)
+{
+    if (spu_coh_lockfree() > 0 && coh_lf_notify(ea, n, NULL)) return;
+    const uint64_t m = spu_lockline_mask_range(ea, n);
+    spu_lockline_lock_mask(m);
+    spu_coh_notify_write_from_ppu(ea);
+    spu_lockline_unlock_mask(m);
+}
+
+void spu_coh_dma_stored_lockfree(uint32_t ea, uint32_t n, const void* self)
+{
+    if (coh_lf_notify(ea, n, self)) return;
+    const uint32_t first = ea & ~127u, last = (uint32_t)(ea + (n ? n - 1u : 0u)) & ~127u;
+    for (uint32_t a = first; ; a += 128u) {
+        if (spu_coh_is_reserved(a)) {
+            const uint64_t m = spu_lockline_mask_ea(a);
+            spu_lockline_lock_mask(m);
+            spu_coh_notify_write_except(a, self);
+            spu_lockline_unlock_mask(m);
+        }
+        if (a == last) break;
     }
 }
 

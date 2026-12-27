@@ -136,29 +136,25 @@ void        spu_lockline_lock_mask(uint64_t mask);
 void        spu_lockline_unlock_mask(uint64_t mask);
 void        spu_coh_notify_write(uint32_t addr);
 void        spu_coh_notify_write_from_ppu(uint32_t addr);
+void        spu_coh_store_reserved(uint8_t* host, uint32_t ea, const void* src, uint32_t n);
+void        spu_coh_stored_reserved(uint32_t ea, uint32_t n);
 #ifdef __cplusplus
 }
 #endif
 
+/* A reserved line: spu_coh_store_reserved stores under the stripe, or with
+ * PS3_COH_LOCKFREE stores and notifies without it (spu_coherency.c). */
 #define VM_WRITE_COH(addr, src, n)                                               \
     do {                                                                      \
         const uint32_t _ca = (uint32_t)(addr);                                  \
         if (spu_coh_is_reserved(_ca)) {                                        \
-            const uint64_t _llm = spu_lockline_mask_range(_ca, (uint32_t)(n)); \
-            spu_lockline_lock_mask(_llm);                                     \
-            gm_store_bytes(vm_ptr8(_ca), (src), (n));                           \
-            spu_coh_notify_write_from_ppu(_ca);                               \
-            spu_lockline_unlock_mask(_llm);                                   \
+            spu_coh_store_reserved(vm_ptr8(_ca), _ca, (src), (uint32_t)(n));   \
         } else {                                                              \
             gm_store_bytes(vm_ptr8(_ca), (src), (n));                           \
             /* store, then re-check: see spu_coh_reserve */                  \
             __atomic_signal_fence(__ATOMIC_SEQ_CST);                          \
-            if (spu_coh_is_reserved(_ca)) {                                    \
-                const uint64_t _llm = spu_lockline_mask_range(_ca, (uint32_t)(n)); \
-                spu_lockline_lock_mask(_llm);                                 \
-                spu_coh_notify_write_from_ppu(_ca);                           \
-                spu_lockline_unlock_mask(_llm);                               \
-            }                                                                 \
+            if (spu_coh_is_reserved(_ca))                                      \
+                spu_coh_stored_reserved(_ca, (uint32_t)(n));                  \
         }                                                                     \
     } while (0)
 
