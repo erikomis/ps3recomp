@@ -279,12 +279,24 @@ void ydkj_release_pending_threads(void) {}
  * (the loader sets it from PT_PROC_PARAM), else lv2's default, 1001. */
 int32_t g_ppu_primary_prio = 1001;
 
+/* Raw host return address of each thread's last syscall/HLE dispatch
+ * (ppu_prof_stamp_ra, below). */
+extern uint32_t ppu_prof_resolve_host(void* ra);
+/* One cache line per thread: every syscall and HLE call of every guest thread
+ * stores here, and packed slots would bounce one line between their cores. */
+typedef struct { void* volatile ra; char pad[64 - sizeof(void*)]; } prof_ra_slot;
+static prof_ra_slot s_prof_ra_slots[PPU_THREAD_MAX] __attribute__((aligned(64)));
+static prof_ra_slot s_prof_main_slot __attribute__((aligned(64)));
+#define s_prof_ra(i)    (s_prof_ra_slots[(i)].ra)
+#define s_prof_main_ra  (s_prof_main_slot.ra)
+
 uint64_t ppu_thread_register_main(void)
 {
     table_lock();
     ppu_thread_info* t = &g_ppu_threads[0];
     if (t->state == PPU_THREAD_STATE_FREE) {
         memset(t, 0, sizeof(*t));
+        __atomic_store_n(&s_prof_ra(0), (void*)0, __ATOMIC_RELAXED);
         t->ctx.thread_id = 1;
         t->state    = PPU_THREAD_STATE_RUNNING;
         t->joinable = 0;                    /* nobody joins the main thread */
@@ -334,13 +346,25 @@ unsigned long long ppu_thread_cpu_us(unsigned tid)
     (void)tid; return 0;
 #endif
 }
+/* The dispatchers (lv2_syscall, ps3_hle_call) stamp the raw host return
+ * address of every call here, one store; it is turned into the guest function
+ * (ppu_prof_resolve_host: a binary search over the whole function registry)
+ * only when something reads it, which is the diagnostics below. Resolving on
+ * every call cost ~0.3% of the main PPU thread on the tablet. A thread whose
+ * slot holds a raw address reads exactly what the old eager stamp stored. */
+static unsigned prof_pc_of(int idx, unsigned eager)
+{
+    void* ra = __atomic_load_n(&s_prof_ra(idx), __ATOMIC_RELAXED);
+    return ra ? (unsigned)ppu_prof_resolve_host(ra) : eager;
+}
+
 /* Last syscall/HLE callsite of guest thread `tid` (see prof_pc). */
 unsigned ppu_thread_prof_pc(unsigned tid)
 {
     if (tid < 2 || tid > PPU_THREAD_MAX) return 0;
     ppu_thread_info* t = &g_ppu_threads[tid - 1];
     if (t->state == PPU_THREAD_STATE_FREE) return 0;
-    return t->prof_pc;
+    return prof_pc_of((int)tid - 1, t->prof_pc);
 }
 
 /* Profiler accessor: snapshot slot idx (0-based). Returns 1 if the slot holds
@@ -355,12 +379,14 @@ int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
     if (idx == 0 && t->state == PPU_THREAD_STATE_FREE) {
         /* slot 0 stays FREE (the main thread never registers) -- serve its
          * dispatcher breadcrumb here so the profiler sees tid 1. */
-        *tid = 1; *cia = s_prof_main_pc; *name = "main";
-        return s_prof_main_pc != 0;
+        void* ra = __atomic_load_n(&s_prof_main_ra, __ATOMIC_RELAXED);
+        unsigned pc = ra ? (unsigned)ppu_prof_resolve_host(ra) : s_prof_main_pc;
+        *tid = 1; *cia = pc; *name = "main";
+        return pc != 0;
     }
     if (t->state == PPU_THREAD_STATE_FREE) return 0;
     *tid  = (unsigned)(idx + 1);
-    { unsigned pp = __atomic_load_n(&t->prof_pc, __ATOMIC_RELAXED);
+    { unsigned pp = prof_pc_of(idx, __atomic_load_n(&t->prof_pc, __ATOMIC_RELAXED));
       *cia = pp ? pp : (unsigned)t->ctx.cia; }
     *name = t->name;
     return 1;
@@ -376,6 +402,26 @@ void ppu_prof_stamp(void* vctx, unsigned lr)
     if (!in_range) { __atomic_store_n(&s_prof_main_pc, lr, __ATOMIC_RELAXED); return; }
     /* Read by the profiler's sampling thread: relaxed atomics, not a lock. */
     __atomic_store_n(&t->prof_pc, lr, __ATOMIC_RELAXED);
+}
+
+/* ppu_prof_stamp with the host return address, resolved when read (above). */
+void ppu_prof_stamp_ra(void* vctx, void* ra)
+{
+    /* The registry inverse is built on the first resolve; do that here, on
+     * the first dispatch, as the eager stamp did, not later on whichever
+     * diagnostic thread happens to read first. */
+    static int s_inv_built = 0;
+    if (__builtin_expect(!__atomic_load_n(&s_inv_built, __ATOMIC_RELAXED), 0)) {
+        (void)ppu_prof_resolve_host(ra);
+        __atomic_store_n(&s_inv_built, 1, __ATOMIC_RELAXED);
+    }
+    char* p = (char*)vctx - offsetof(ppu_thread_info, ctx);
+    ppu_thread_info* t = (ppu_thread_info*)p;
+    if (!(t >= g_ppu_threads && t < g_ppu_threads + PPU_THREAD_MAX)) {
+        __atomic_store_n(&s_prof_main_ra, ra, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_store_n(&s_prof_ra(t - g_ppu_threads), ra, __ATOMIC_RELAXED);
 }
 
 /* Set by _sys_ppu_thread_create around its call into sys_ppu_thread_create:
@@ -407,6 +453,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
 
     ppu_thread_info* t = &g_ppu_threads[slot];
     memset(t, 0, sizeof(*t));
+    __atomic_store_n(&s_prof_ra(slot), (void*)0, __ATOMIC_RELAXED);
 
     /* Allocate guest stack */
     uint32_t stack_addr = vm_stack_allocate(&g_vm_stack_alloc, stack_size);
@@ -1414,7 +1461,7 @@ void ps3_thread_dump_now(const char* why)
             if (t->state != PPU_THREAD_STATE_RUNNING && t->state != PPU_THREAD_STATE_DETACHED) continue;
             const ppu_context* c = &t->ctx;
             fprintf(stderr, "[tdump] tid=%-3d %-28s lr=0x%08X sp=0x%08X prof=0x%08X chain:",
-                    i + 1, t->name, (uint32_t)c->lr, (uint32_t)c->gpr[1], t->prof_pc);
+                    i + 1, t->name, (uint32_t)c->lr, (uint32_t)c->gpr[1], prof_pc_of(i, t->prof_pc));
             uint32_t sp = (uint32_t)c->gpr[1];
             for (int d = 0; d < 14 && sp; d++) {
                 const uint32_t next = td_rd32(sp + 4);      /* low word of the 64-bit back chain */

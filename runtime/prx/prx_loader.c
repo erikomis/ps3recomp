@@ -28,7 +28,41 @@ typedef struct { uint32_t nid; uint32_t guest_addr; } prx_export_reg_entry;
 static prx_export_reg_entry s_export_reg[PRX_EXPORT_REG_CAP];
 static uint32_t             s_export_reg_n = 0;
 
+/* NID memo in front of the registry. ps3_hle_call asks prx_resolve_export on
+ * EVERY import call, not once per import, and most of inFAMOUS 2's hot imports
+ * are host handlers that no module exports, so each call walked the whole
+ * registry to find nothing (~0.4% of the main PPU thread on the tablet). The
+ * memo keeps the answer per NID, a found address or 0, in one 64-bit word
+ * ((nid << 32) | guest_addr; 0 = empty slot). Misses and every change to the
+ * registry take one lock and a change clears the memo inside it, so an answer
+ * the memo gives was the registry's answer at some point during the call. */
+#define PRX_NID_MEMO_BITS 10
+#define PRX_NID_MEMO_SIZE (1u << PRX_NID_MEMO_BITS)
+static uint64_t s_nid_memo[PRX_NID_MEMO_SIZE];
+static int      s_export_reg_lock = 0;
+static void export_reg_lock(void)
+{
+    while (__atomic_exchange_n(&s_export_reg_lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&s_export_reg_lock, __ATOMIC_RELAXED)) { }
+}
+static void export_reg_unlock(void) { __atomic_store_n(&s_export_reg_lock, 0, __ATOMIC_RELEASE); }
+static uint32_t nid_memo_slot(uint32_t nid) { return (nid * 2654435761u) >> (32 - PRX_NID_MEMO_BITS); }
+static void nid_memo_clear(void)
+{
+    for (uint32_t i = 0; i < PRX_NID_MEMO_SIZE; i++)
+        __atomic_store_n(&s_nid_memo[i], 0, __ATOMIC_RELAXED);
+}
+
+static void prx_export_register_locked(uint32_t nid, uint32_t guest_addr);
 static void prx_export_register(uint32_t nid, uint32_t guest_addr)
+{
+    export_reg_lock();
+    prx_export_register_locked(nid, guest_addr);
+    nid_memo_clear();
+    export_reg_unlock();
+}
+
+static void prx_export_register_locked(uint32_t nid, uint32_t guest_addr)
 {
     /* Last writer wins if two modules export the same NID (matches the PS3
      * loader's link order). Overwrite an existing entry rather than duplicate. */
@@ -46,22 +80,31 @@ static void prx_export_register(uint32_t nid, uint32_t guest_addr)
 
 uint32_t prx_resolve_export(uint32_t nid)
 {
+    uint64_t* slot = &s_nid_memo[nid_memo_slot(nid)];
+    const uint64_t e = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (e && (uint32_t)(e >> 32) == nid) return (uint32_t)e;
+    export_reg_lock();
+    uint32_t a = 0;
     for (uint32_t i = 0; i < s_export_reg_n; i++)
-        if (s_export_reg[i].nid == nid)
-            return s_export_reg[i].guest_addr;
-    return 0;
+        if (s_export_reg[i].nid == nid) { a = s_export_reg[i].guest_addr; break; }
+    if (nid) __atomic_store_n(slot, ((uint64_t)nid << 32) | a, __ATOMIC_RELEASE);
+    export_reg_unlock();
+    return a;
 }
 
 uint32_t prx_export_registry_count(void) { return s_export_reg_n; }
 
 static void prx_export_unregister(uint32_t nid, uint32_t guest_addr)
 {
+    export_reg_lock();
     for (uint32_t i = 0; i < s_export_reg_n; i++) {
         if (s_export_reg[i].nid == nid && s_export_reg[i].guest_addr == guest_addr) {
             s_export_reg[i] = s_export_reg[--s_export_reg_n];
-            return;
+            break;
         }
     }
+    nid_memo_clear();
+    export_reg_unlock();
 }
 
 int prx_place_module(const prx_module* m, prx_register_fn reg)

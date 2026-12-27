@@ -2185,6 +2185,29 @@ static uint32_t g_addr[PPU_HASH_SIZE];
 static ppu_fn   g_fn[PPU_HASH_SIZE];
 static uint32_t g_fn_count = 0;
 
+/* Front cache of the indirect-call fast path (PS3_ICALL_FAST, below). The
+ * registry above is a 3 MB hash whose probe is two dependent loads into two
+ * arrays at a random slot; a walking profile on the tablet had both loads
+ * missing the cache on most calls (the first was 40% of ps3_indirect_call's
+ * samples, the second 16%). This direct-mapped 32 KB table keeps the targets
+ * actually called, each in ONE 64-bit word, so a hit is a single load:
+ *   bits 63..34  guest address >> 2   (lifted entry points are 4-aligned)
+ *   bits 33..0   (host fn - &ppu_lookup) / 4 + 2^33   (signed offset)
+ * 0 is empty: no 4-aligned guest address but 0 has a zero key, and the fast
+ * path never asks for 0. Only registry hits are cached and a registration
+ * that REPLACES a mapping clears the table, so a hit returns what the
+ * registry would. */
+#define ICALL_FC_BITS 12
+#define ICALL_FC_SIZE (1u << ICALL_FC_BITS)
+static uint64_t g_icall_fc[ICALL_FC_SIZE];
+static uint32_t g_icall_fc_gen = 0;   /* bumped before every clear (see the insert) */
+static void icall_fc_clear(void)
+{
+    __atomic_fetch_add(&g_icall_fc_gen, 1, __ATOMIC_SEQ_CST);
+    for (uint32_t i = 0; i < ICALL_FC_SIZE; i++)
+        __atomic_store_n(&g_icall_fc[i], 0, __ATOMIC_RELAXED);
+}
+
 extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
 {
     uint32_t a = (uint32_t)addr;
@@ -2193,7 +2216,7 @@ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
      * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
         if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++; return; }
-        if (g_addr[i] == a) { g_fn[i] = fn; return; }   /* overwrite */
+        if (g_addr[i] == a) { g_fn[i] = fn; icall_fc_clear(); return; }   /* overwrite */
         i = (i + 1) & PPU_HASH_MASK;
     }
     static int warned = 0;
@@ -2621,7 +2644,26 @@ static int icall_mode_init(void)
     for (const char* k : knobs) if (getenv(k)) return 1;
     return 0;
 }
-static inline ppu_fn icall_fast_fn(uint32_t addr)
+/* A front-cache miss: the registry, then the entry for next time. */
+static __attribute__((noinline)) ppu_fn icall_fc_miss(uint32_t addr, uint64_t* slot)
+{
+    const intptr_t base = (intptr_t)(void*)&ppu_lookup;
+    const uint32_t gen = __atomic_load_n(&g_icall_fc_gen, __ATOMIC_SEQ_CST);
+    ppu_fn fn = ppu_lookup(addr);
+    if (fn && !(addr & 3)) {
+        const intptr_t off = (intptr_t)(void*)fn - base;
+        if (!(off & 3) && off >= -((intptr_t)1 << 35) && off < ((intptr_t)1 << 35)) {
+            __atomic_store_n(slot, ((uint64_t)(addr >> 2) << 34) | (uint64_t)((off >> 2) + ((intptr_t)1 << 33)),
+                             __ATOMIC_SEQ_CST);
+            /* A mapping replaced while we looked it up: the clear may have run
+             * before our store, so take the entry out again. */
+            if (__atomic_load_n(&g_icall_fc_gen, __ATOMIC_SEQ_CST) != gen)
+                __atomic_store_n(slot, 0, __ATOMIC_SEQ_CST);
+        }
+    }
+    return fn;
+}
+static inline __attribute__((always_inline)) ppu_fn icall_fast_fn(uint32_t addr)
 {
     int m = __atomic_load_n(&g_icall_mode, __ATOMIC_RELAXED);
     if (__builtin_expect(m < 0, 0)) {
@@ -2629,7 +2671,15 @@ static inline ppu_fn icall_fast_fn(uint32_t addr)
         __atomic_store_n(&g_icall_mode, m, __ATOMIC_RELAXED);
         if (m == 1) fprintf(stderr, "[ppu] indirect-call fast path off (diagnostic knob set)\n");
     }
-    return (m == 0 && addr) ? ppu_lookup(addr) : nullptr;
+    if (m != 0 || !addr) return nullptr;
+    /* the front cache (see g_icall_fc) */
+    const uint32_t k = addr >> 2;
+    uint64_t* slot = &g_icall_fc[(k ^ (k >> ICALL_FC_BITS)) & (ICALL_FC_SIZE - 1)];
+    const uint64_t e = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    if (__builtin_expect((uint32_t)(e >> 34) == k && !(addr & 3), 1))
+        return (ppu_fn)(void*)((intptr_t)(void*)&ppu_lookup
+                               + (((intptr_t)(e & ((1ull << 34) - 1)) - ((intptr_t)1 << 33)) << 2));
+    return icall_fc_miss(addr, slot);
 }
 #ifdef PPU_TRAMP
 #  define ICALL_TRAMP(c) PPU_TRAMP(c)
@@ -3301,7 +3351,7 @@ extern "C" int lv2_try_syscall(ppu_context* ctx);
  * A few syscalls the CRT needs at boot are handled inline (boot-tuned); the
  * rest are dispatched to the real lv2 table, and only genuinely-unregistered
  * numbers fall through to the return-CELL_OK stub. */
-extern "C" void ppu_prof_stamp(void* ctx, unsigned lr);
+extern "C" void ppu_prof_stamp_ra(void* ctx, void* ra);
 extern "C" __attribute__((weak)) void ppu_gcm_pump(void);   /* cellGcmSys.c */
 /* In-flight lv2 syscall per guest thread; 0 = not in a syscall. See the guard
  * in lv2_syscall() below. */
@@ -3362,7 +3412,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
     /* Guest-PC breadcrumb for the sampling profiler: record the syscall
      * callsite (lr) in the runtime-side thread info. cia itself is the thread
      * entry OPD (load-bearing for the entry trampoline) -- do not touch it. */
-    ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
+    ppu_prof_stamp_ra(ctx, __builtin_return_address(0));   /* resolved when read */
     /* PS3_SCTRACE_TID: trace every lv2 syscall made by the loader/worker thread
      * (tid=1) so we can see what it does AFTER receiving its q=1 event and why
      * it never registers handlers / loads assets. */

@@ -994,12 +994,26 @@ void cellGcm_request_tick(void)
 void ppu_gcm_pump(void)
 {
     gcm_db_guest_check();
+    /* Every HLE call and lv2 syscall of every guest thread comes through here,
+     * and almost always nothing is pending. Look before taking: the pump lock
+     * and the two exchanges are three atomic read-modify-writes on lines all
+     * the guest threads share (~0.5% of the main PPU thread on the tablet).
+     * A tick marked after this look is delivered at the next call, as one
+     * marked just after the exchanges always was. GCM_PUMP_DBG counts every
+     * call, so it keeps the old path. */
+    static int d = -1;
+    if (d < 0) d = getenv("GCM_PUMP_DBG") ? 1 : 0;
+#ifdef _WIN32
+    if (!d && !s_gcm_pending && !s_user_pending) return;
+#else
+    if (!d && !atomic_load_explicit(&s_gcm_pending, memory_order_relaxed)
+           && !atomic_load_explicit(&s_user_pending, memory_order_relaxed)) return;
+#endif
     if (!GCM_PUMP_TRY_ENTER()) return;
     long p = (long)GCM_PENDING_TAKE();
     u64 user = GCM_USER_PENDING_TAKE();
     /* GCM_PUMP_DBG=1: how often each guest handler is actually delivered. */
-    { static int d = -1; static unsigned nv, nf, calls;
-      if (d < 0) d = getenv("GCM_PUMP_DBG") ? 1 : 0;
+    { static unsigned nv, nf, calls;
       if (d) { calls++; if (p & 1) nv++; if (p & 2) nf++;
                if ((calls % 20000) == 0)
                    fprintf(stderr, "[gcm-pump] calls=%u vblank=%u flip=%u vcount=%u%c",
