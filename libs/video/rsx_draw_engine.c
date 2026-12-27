@@ -39,6 +39,7 @@
 #include <string.h>
 #include "../../include/ps3emu/ps3_toggles.h"   /* PS3_TOGGLE_FILE: live knobs */
 #include "../../include/ps3emu/ps3_ftrace.h"    /* PS3_FTRACE: compile / texture spans */
+#include "rsx_ab.h"   /* PS3RECOMP_AB_PERIOD: the RSXCPU knobs below */
 
 /* Knobs PS3_TOGGLE_FILE can change while the game runs (their watchers only
  * store; the RSX thread reads). */
@@ -426,6 +427,10 @@ static struct {
     u32 n_verts;
     u32 vbuf;          /* a cached persistent vertex buffer this draw uses, else 0 */
     int vbuf_hit;      /* dc.verts was NOT filled: the cache supplied the vertices */
+    /* PS3RECOMP_ENG_LAZY_REFS: only refs[0] is written; the rest are
+     * refs_lazy_lo + i with refs_lazy_base (dc_refs_materialize). */
+    int refs_lazy;
+    u32 refs_lazy_lo, refs_lazy_base;
 
     rsx_vertex_layout_plan layout;
     rsx_vertex_fetch_plan fetch_plan;
@@ -3364,6 +3369,113 @@ static void eng_ds_frame_end(u32 frame_draws)
     memset(&ds, 0, sizeof ds); memset(ds_pk_ns, 0, sizeof ds_pk_ns); ds_pk_scanned = 0; memset(ds_memo_hit, 0, sizeof ds_memo_hit); memset(ds_memo_miss, 0, sizeof ds_memo_miss); ds_th_ns = ds_th_bytes = ds_th_count = ds_th_changed = 0; ds_vc_hit = ds_vc_miss = ds_vc_skip = ds_vc_new = ds_vc_hashed = ds_vc_ns = 0; ds_ic_hit = ds_ic_miss = ds_ic_new = ds_ic_hashed = 0; ds_if_hit = ds_if_miss = 0; ds_tm_hit = ds_tm_full = ds_tm_kept = 0;
 }
 
+/* ---- RSX thread CPU knobs (inf2_work/rsxcpu) --------------------------------
+ * All off unless set; each is live only in the "on" half of an in-run A/B
+ * (PS3RECOMP_AB_PERIOD, sampled once a frame so a draw never sees a flip).
+ *
+ * PS3RECOMP_ENG_VC_SPARSE=1|2: a RESIDENT vertex- or index-cache entry is
+ *   checked by a sampled hash of its guest bytes (64 of every 512, plus the
+ *   last 64; all of a span up to 192 bytes) instead of all of them, and by
+ *   the full hash every eighth frame (staggered by entry) -- the policy the
+ *   texture cache has had since eng_texture_sparse_hash. Hashing every byte
+ *   of every draw's vertices and indices (15 MB a frame at the pier, cold in
+ *   the cache: ~230k line misses) was 10% of the RSX thread on the tablet.
+ *   A rewrite of the buffer shows at once; a write that touches only
+ *   unsampled bytes shows at the entry's next full frame (<= 8 frames).
+ *   An entry that is not resident yet, or whose bytes changed, is hashed in
+ *   full as before. =2 also runs the full hash on every sampled check and
+ *   reports a change the sample did not see ([vsparse] lines), drawing from
+ *   the full hash's verdict: exact, and the evidence for =1.
+ * PS3RECOMP_ENG_LAZY_REFS=1: an index-cache hit wrote one reference per
+ *   unique vertex only for the fetch plan to read the first (a consecutive
+ *   run); it now writes the first and the rest only if something asks.
+ * PS3RECOMP_ENG_TEX_MEMO_N=<n>: entries of the texture memo (64, direct
+ *   mapped: a frame has hundreds of distinct texture sets), a power of two
+ *   up to 4096.
+ * PS3RECOMP_ENG_VC_PREFETCH=1: an index-cache entry remembers which vertex
+ *   cache slot its last hit used and asks for that line early.
+ * PS3RECOMP_ENG_RSXCPU_STAT=<seconds>: a line every so often with this
+ *   thread's CPU time and draws per frame, per A/B half.
+ * PS3RECOMP_ENG_RC_ROTATE=1 (with PS3RECOMP_AB_PERIOD): each "on" half has
+ *   only ONE of the four knobs live, in turn (sparse, lazy refs, texture
+ *   memo size, prefetch), and the stat line keeps running totals per knob:
+ *   four A/Bs against the same "off" halves in one run. */
+static u32 s_rc_frame = ~0u;
+static int s_rc_phase = 1;
+static int s_rc_only = -1;             /* RC_ROTATE: the knob of this on half (0..3), -1 = all of them */
+static int eng_rc_phase(void)
+{
+    if (__builtin_expect(s_rc_frame != g.frames, 0)) {
+        static int rot = -1;
+        if (rot < 0) { const char* e = getenv("PS3RECOMP_ENG_RC_ROTATE"); rot = (e && *e == '1') ? 1 : 0; }
+        s_rc_frame = g.frames;
+        const double p = rsx_ab_period();
+        if (p <= 0.0) { s_rc_phase = 1; s_rc_only = -1; }
+        else {
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            const long long k = (long long)(((double)ts.tv_sec + (double)ts.tv_nsec * 1e-9) / p);   /* as rsx_ab_phase_at */
+            s_rc_phase = (k & 1) == 0;
+            s_rc_only = rot ? (int)((k >> 1) & 3) : -1;
+        }
+    }
+    return s_rc_phase;
+}
+static inline int eng_rc_live(int knob) { return eng_rc_phase() && (s_rc_only < 0 || s_rc_only == knob); }
+#define ENG_RC_KNOB(fn, name, knob)                                                   \
+    static int fn##_v = -1;                                                           \
+    static inline int fn(void)                                                        \
+    {                                                                                 \
+        if (__builtin_expect(fn##_v < 0, 0)) { const char* e = getenv(name); fn##_v = e ? atoi(e) : 0; \
+                                               if (fn##_v < 0) fn##_v = 0; }          \
+        return fn##_v ? (eng_rc_live(knob) ? fn##_v : 0) : 0;                         \
+    }
+ENG_RC_KNOB(eng_vsparse, "PS3RECOMP_ENG_VC_SPARSE", 0)
+ENG_RC_KNOB(eng_lazy_refs, "PS3RECOMP_ENG_LAZY_REFS", 1)
+ENG_RC_KNOB(eng_vc_prefetch, "PS3RECOMP_ENG_VC_PREFETCH", 3)
+static u64 s_vsp_sampled, s_vsp_full, s_vsp_checked, s_vsp_missed, s_vsp_caught;
+/* Once a frame, on the RSX thread. */
+static void eng_rc_stat_frame(u32 frame_draws)
+{
+    static int secs = -1;
+    if (__builtin_expect(secs < 0, 0)) { const char* e = getenv("PS3RECOMP_ENG_RSXCPU_STAT"); secs = e ? atoi(e) : 0; if (secs < 0) secs = 0; }
+    if (!secs) return;
+    static u64 cpu_last, t_last, cpu[2], draws[2]; static u32 nf[2];
+    static u64 rcpu[5], rdraws[5]; static u32 rnf[5];   /* RC_ROTATE totals: off, then the four knobs */
+    struct timespec ct, mt; u64 c = 0;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ct) == 0) c = (u64)ct.tv_sec * 1000000000ull + (u64)ct.tv_nsec;
+    clock_gettime(CLOCK_MONOTONIC, &mt);
+    const u64 now = (u64)mt.tv_sec * 1000000000ull + (u64)mt.tv_nsec;
+    const int ph = s_rc_phase ? 1 : 0;          /* the half the frame just drawn ran in ... */
+    const int only = s_rc_only;
+    (void)eng_rc_phase();                       /* ... and the next frame's, sampled every frame */
+    if (cpu_last && c > cpu_last && frame_draws > 1000) {
+        cpu[ph] += c - cpu_last; draws[ph] += frame_draws; nf[ph]++;
+        if (!ph || only >= 0) { const int b = ph ? 1 + only : 0; rcpu[b] += c - cpu_last; rdraws[b] += frame_draws; rnf[b]++; }
+    }
+    cpu_last = c;
+    if (!t_last) t_last = now;
+    if (now - t_last < (u64)secs * 1000000000ull) return;
+    t_last = now;
+    char line[400]; int p = snprintf(line, sizeof line, "[rsxcpu]");
+    for (int k = 1; k >= 0; k--)
+        if (nf[k]) p += snprintf(line + p, sizeof line - (size_t)p, " ab=%d: %.2f ms cpu a frame, %.0f draws, %.3f us a draw (%u frames);",
+                                 k, cpu[k] / 1e6 / nf[k], (double)draws[k] / nf[k], draws[k] ? cpu[k] / 1e3 / draws[k] : 0.0, nf[k]);
+    if (s_vsp_sampled || s_vsp_full)
+        p += snprintf(line + p, sizeof line - (size_t)p, " vsparse: %llu sampled, %llu full, %llu caught by the sample; verify %llu checked, %llu MISSED",
+                      (unsigned long long)s_vsp_sampled, (unsigned long long)s_vsp_full, (unsigned long long)s_vsp_caught,
+                      (unsigned long long)s_vsp_checked, (unsigned long long)s_vsp_missed);
+    fprintf(stderr, "%s\n", line);
+    if (rnf[1] | rnf[2] | rnf[3] | rnf[4]) {    /* running totals: cpu ms / draws / frames, so two lines can be differenced */
+        static const char* const nm[5] = { "off", "sparse", "lazy", "texmemo", "prefetch" };
+        p = snprintf(line, sizeof line, "[rsxcpu] rotate totals:");
+        for (int k = 0; k < 5; k++)
+            p += snprintf(line + p, sizeof line - (size_t)p, " %s %.1f ms / %llu draws / %u frames;",
+                          nm[k], rcpu[k] / 1e6, (unsigned long long)rdraws[k], rnf[k]);
+        fprintf(stderr, "%s\n", line);
+    }
+    memset(cpu, 0, sizeof cpu); memset(draws, 0, sizeof draws); memset(nf, 0, sizeof nf);
+}
+
 /* Turn this group's batches into a reference list, recording a CUT rather
  * than fetching a phantom vertex wherever the restart sentinel appears, then
  * collapse repeated references and fetch each unique vertex once.
@@ -3381,9 +3493,10 @@ static void eng_ds_frame_end(u32 frame_draws)
  * geometry) is not hashed again for a while. PS3RECOMP_ENG_VCACHE=0 = off. */
 typedef struct {
     u64 key, content;
+    u64 sparse;                  /* PS3RECOMP_ENG_VC_SPARSE: the sampled hash that went with `content` */
     u32 vbuf, bytes, n, stride;
     u32 last_frame, seen_frame, skip_until;
-    u8 seen, changes;
+    u8 seen, changes, sparse_ok;
 } eng_vc_entry;
 #define ENG_VC_SIZE   65536u
 #define ENG_VC_BUDGET (512ull << 20)
@@ -3429,6 +3542,31 @@ static u64 eng_hash_span(const u8* src, u64 n, u64 seed)
     for (; i < n; i++) { r ^= src[i]; r *= 1099511628211ull; }
     return r;
 }
+
+/* PS3RECOMP_ENG_VC_SPARSE: 64 bytes of every 512 and the last 64; a span of
+ * up to 192 bytes in full. Four chains, two words of a block each. */
+static u64 eng_sparse_span(const u8* src, u64 n, u64 seed)
+{
+    if (n <= 192u) return eng_hash_span(src, n, seed);
+    u64 a = seed ^ 0x9E3779B97F4A7C15ull, b = seed ^ 0xC2B2AE3D27D4EB4Full,
+        c = seed ^ 0x165667B19E3779F9ull, d = seed ^ 0x27D4EB2F165667C5ull;
+    u64 w[8];
+    for (u64 i = 0; i + 64 <= n; i += 512) {
+        memcpy(w, src + i, sizeof w);
+        a = (a ^ w[0]) * 1099511628211ull; b = (b ^ w[1]) * 1099511628211ull;
+        c = (c ^ w[2]) * 1099511628211ull; d = (d ^ w[3]) * 1099511628211ull;
+        a = (a ^ w[4]) * 1099511628211ull; b = (b ^ w[5]) * 1099511628211ull;
+        c = (c ^ w[6]) * 1099511628211ull; d = (d ^ w[7]) * 1099511628211ull;
+    }
+    memcpy(w, src + n - 64, sizeof w);
+    a = (a ^ w[0]) * 1099511628211ull; b = (b ^ w[1]) * 1099511628211ull;
+    c = (c ^ w[2]) * 1099511628211ull; d = (d ^ w[3]) * 1099511628211ull;
+    a = (a ^ w[4]) * 1099511628211ull; b = (b ^ w[5]) * 1099511628211ull;
+    c = (c ^ w[6]) * 1099511628211ull; d = (d ^ w[7]) * 1099511628211ull;
+    return n ^ a ^ (b * 3u) ^ (c * 5u) ^ (d * 7u);
+}
+/* The frame an entry gets its full hash whatever the sample says. */
+static inline int eng_sparse_full_frame(u32 slot) { return ((g.frames + slot) & 7u) == 0; }
 
 /* Word-at-a-time mix for the cache key (the byte-wise FNV of ~200 bytes of
  * attribute description per draw was most of the probe's cost). */
@@ -3550,12 +3688,46 @@ static eng_vc_entry* eng_vc_probe(const rsx_vertex_layout_plan* layout, u64* con
             const u8* t = lo[j]; lo[j] = lo[j - 1]; lo[j - 1] = t;
             t = hi[j]; hi[j] = hi[j - 1]; hi[j - 1] = t;
         }
-    u64 c = 0x51ED270B27A3F5E1ull;
+    /* Merge in place: lo/hi[0..nm) are the disjoint spans. */
+    u32 nm = 0;
     for (u32 i = 0; i < nr; ) {
         const u8* a0 = lo[i]; const u8* a1 = hi[i];
         for (i++; i < nr && lo[i] <= a1 + 64; i++) if (hi[i] > a1) a1 = hi[i];
-        c = eng_hash_span(a0, (u64)(a1 - a0), c);
-        ds_vc_hashed += (u64)(a1 - a0);
+        lo[nm] = a0; hi[nm] = a1; nm++;
+    }
+    /* PS3RECOMP_ENG_VC_SPARSE: a resident entry, not on its full frame. */
+    const int sp_mode = eng_vsparse();
+    u64 sp = 0x6A09E667F3BCC908ull;
+    if (sp_mode) {
+        for (u32 i = 0; i < nm; i++) sp = eng_sparse_span(lo[i], (u64)(hi[i] - lo[i]), sp);
+        if (e->vbuf && e->sparse_ok && !eng_sparse_full_frame((u32)(e - s_vc))) {
+            if (sp == e->sparse) {
+                s_vsp_sampled++;
+                if (__builtin_expect(sp_mode == 1, 1)) { *content = e->content; return e; }
+                u64 cf = 0x51ED270B27A3F5E1ull;                 /* =2: what the full hash says */
+                for (u32 i = 0; i < nm; i++) cf = eng_hash_span(lo[i], (u64)(hi[i] - lo[i]), cf);
+                s_vsp_checked++;
+                if (cf != e->content) {
+                    if (s_vsp_missed++ < 32)
+                        fprintf(stderr, "[vsparse] MISSED vertex change: frame %u draw %u key %016llx, %u spans, first %llu bytes\n",
+                                g.frames, g.guest_draws, (unsigned long long)e->key, nm, (unsigned long long)(hi[0] - lo[0]));
+                    e->sparse_ok = 0;
+                }
+                *content = cf;
+                return e;
+            }
+            s_vsp_caught++;
+        }
+    }
+    u64 c = 0x51ED270B27A3F5E1ull;
+    for (u32 i = 0; i < nm; i++) {
+        c = eng_hash_span(lo[i], (u64)(hi[i] - lo[i]), c);
+        ds_vc_hashed += (u64)(hi[i] - lo[i]);
+    }
+    if (sp_mode) {
+        s_vsp_full++;
+        /* The sample belongs to `content` only when this full hash confirms it. */
+        if (e->seen && e->content == c) { e->sparse = sp; e->sparse_ok = 1; } else e->sparse_ok = 0;
     }
     *content = c;
     return e;
@@ -3585,6 +3757,7 @@ static void eng_vc_after_fetch(eng_vc_entry* e, u64 content, u32 stride)
         eng_vc_drop(e);
         if (++e->changes >= 3) { e->skip_until = g.frames + 240u; e->changes = 0; }
     }
+    if (e->content != content) e->sparse_ok = 0;
     e->content = content; e->seen = 1; e->seen_frame = g.frames; e->last_frame = g.frames;
 }
 
@@ -3604,10 +3777,12 @@ static void eng_vc_after_fetch(eng_vc_entry* e, u64 content, u32 stride)
  * with no restart cut qualify. PS3RECOMP_ENG_ICACHE=0 (live) = off. */
 typedef struct {
     u64 key, content;
+    u64 sparse;                  /* PS3RECOMP_ENG_VC_SPARSE: the sampled hash that went with `content` */
     u32 ibuf, n_draw;            /* persistent rebuilt index list, its length */
     u32 lo, span, n_src;         /* first vertex id, unique vertices, source references */
     u32 last_frame, seen_frame, skip_until;
-    u8 seen, changes;
+    u32 vc_hint;                 /* PS3RECOMP_ENG_VC_PREFETCH: the vertex cache slot of the last hit */
+    u8 seen, changes, sparse_ok;
 } eng_ic_entry;
 #define ENG_IC_SIZE   16384u
 #define ENG_IC_BUDGET (128ull << 20)
@@ -3677,7 +3852,9 @@ static eng_ic_entry* eng_ic_probe(const rsx_dsp_index_array* ia, u32 ia_loc, int
     key = eng_vc_mix(key, ((u64)g.rsx.current_primitive << 32) | base_index);
     key = eng_vc_mix(key, restart_en ? restart_val : 0u);
     key = eng_vc_mix(key, dc.n_idx);
-    u64 c = 0x2B992DDFA23249D6ull;
+    /* The runs first (a draw that does not qualify leaves no entry), the
+     * table next, the bytes last: which hash they get depends on the entry. */
+    const u8* runs[ENG_MAX_BATCHES]; u64 run_bytes[ENG_MAX_BATCHES];
     for (u32 b = 0; b < dc.n_idx; b++) {
         const u32 first = dc.idx[b].first, count = dc.idx[b].count;
         key = eng_vc_mix(key, ((u64)first << 32) | count);
@@ -3685,22 +3862,53 @@ static eng_ic_entry* eng_ic_probe(const rsx_dsp_index_array* ia, u32 ia_loc, int
         if (!count || start + bytes > 0x100000000ull) return NULL;
         const u8* run = eng_guest_ptr(NULL, ia_loc, (u32)start, (u32)bytes);
         if (!run) return NULL;
-        c = eng_hash_span(run, bytes, c);
-        ds_ic_hashed += bytes;
+        runs[b] = run; run_bytes[b] = bytes;
     }
     if (!key) key = 1;
     u32 p = (u32)(key ^ (key >> 32)) & (ENG_IC_SIZE - 1u);
+    eng_ic_entry* e = NULL;
     for (u32 probe = 0; probe < 32; probe++, p = (p + 1) & (ENG_IC_SIZE - 1u)) {
-        if (s_ic[p].key == key) { *content = c; return &s_ic[p]; }
+        if (s_ic[p].key == key) { e = &s_ic[p]; break; }
         if (!s_ic[p].key) {
             if (s_ic_used >= ENG_IC_SIZE / 4u * 3u) { eng_ic_prune(); return NULL; }
-            eng_ic_entry* e = &s_ic[p];
+            e = &s_ic[p];
             memset(e, 0, sizeof *e); e->key = key; s_ic_used++;
-            *content = c;
-            return e;
+            break;
         }
     }
-    return NULL;
+    if (!e) return NULL;
+    if (e->ibuf && eng_vc_prefetch()) __builtin_prefetch(&s_vc[e->vc_hint & (ENG_VC_SIZE - 1u)]);
+    const int sp_mode = eng_vsparse();
+    u64 sp = 0x3C6EF372FE94F82Bull;
+    if (sp_mode) {
+        for (u32 b = 0; b < dc.n_idx; b++) sp = eng_sparse_span(runs[b], run_bytes[b], sp);
+        if (e->ibuf && e->sparse_ok && !eng_sparse_full_frame((u32)(e - s_ic))) {
+            if (sp == e->sparse) {
+                s_vsp_sampled++;
+                if (__builtin_expect(sp_mode == 1, 1)) { *content = e->content; return e; }
+                u64 cf = 0x2B992DDFA23249D6ull;                 /* =2: what the full hash says */
+                for (u32 b = 0; b < dc.n_idx; b++) cf = eng_hash_span(runs[b], run_bytes[b], cf);
+                s_vsp_checked++;
+                if (cf != e->content) {
+                    if (s_vsp_missed++ < 32)
+                        fprintf(stderr, "[vsparse] MISSED index change: frame %u draw %u key %016llx, %u runs, first %llu bytes\n",
+                                g.frames, g.guest_draws, (unsigned long long)e->key, dc.n_idx, (unsigned long long)run_bytes[0]);
+                    e->sparse_ok = 0;
+                }
+                *content = cf;
+                return e;
+            }
+            s_vsp_caught++;
+        }
+    }
+    u64 c = 0x2B992DDFA23249D6ull;
+    for (u32 b = 0; b < dc.n_idx; b++) { c = eng_hash_span(runs[b], run_bytes[b], c); ds_ic_hashed += run_bytes[b]; }
+    if (sp_mode) {
+        s_vsp_full++;
+        if (e->seen && e->content == c) { e->sparse = sp; e->sparse_ok = 1; } else e->sparse_ok = 0;
+    }
+    *content = c;
+    return e;
 }
 /* After an indexed draw went the whole way (the rebuilt list is in
  * g.indices): a second sighting of the same indices in a later frame makes
@@ -3723,6 +3931,7 @@ static void eng_ic_after_draw(eng_ic_entry* e, u64 content, u32 n_draw)
         eng_ic_drop(e);
         if (++e->changes >= 3) { e->skip_until = g.frames + 240u; e->changes = 0; }
     }
+    if (e->content != content) e->sparse_ok = 0;
     e->content = content; e->seen = 1; e->seen_frame = g.frames; e->last_frame = g.frames;
 }
 
@@ -3977,9 +4186,18 @@ void rsx_draw_engine_idx_fast_verify_stats(unsigned long long* checked, unsigned
     if (missed) *missed = s_ifv_missed;
 }
 
+/* PS3RECOMP_ENG_LAZY_REFS: write the references an index-cache hit left out. */
+static void dc_refs_materialize(void)
+{
+    if (!dc.refs_lazy) return;
+    dc.refs_lazy = 0;
+    for (u32 i = 0; i < dc.n_refs; i++) { dc.refs[i].vertex_id = dc.refs_lazy_lo + i; dc.refs[i].base_index = dc.refs_lazy_base; }
+}
+
 static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
 {
     s_ic_cur = NULL; s_ic_hit = 0; s_ic_ranged = 0;
+    dc.refs_lazy = 0;
     s_ifv.armed = 0;
     /* PS3RECOMP_ENG_ICACHE: an index-only draw whose rebuilt list is resident
      * and whose vertices the vertex cache holds skips the index work. */
@@ -3997,11 +4215,23 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
             dc_reserve_refs(e->span)) {
             /* The references the range remap would have left: span
              * consecutive vertex ids from lo. */
-            for (u32 i = 0; i < e->span; i++) { dc.refs[i].vertex_id = e->lo + i; dc.refs[i].base_index = base_index; }
             dc.n_refs = e->span; dc.n_source_refs = e->n_src; dc.refs_remapped = 1; dc.n_cuts = 0;
             dc.layout = *layout;
             dc_plan_init(layout);
             rsx_vertex_fetch_plan_set_inline(&dc.fetch_plan, &g.rsx, NULL, 0);
+            /* The fetch plan reads only refs[0] of a consecutive run whose
+             * elements do not wrap the 20-bit index and whose attributes are
+             * all per-vertex (rsx_vertex_fetch_plan_prepare_ex); a vertex
+             * cache hit reads none. PS3RECOMP_ENG_LAZY_REFS writes the rest
+             * only when one of those does not hold or the draw needs them. */
+            int lazy = e->span > 1 && eng_lazy_refs() &&
+                       (u64)rsx_vertex_element_index(e->lo, base_index, 0, 0) + e->span - 1u <= 0x000FFFFFu;
+            for (u32 slot = 0; lazy && slot < layout->count; slot++)
+                if (dc.fetch_plan.attr[layout->attrs[slot]].desc.frequency > 1) lazy = 0;
+            if (e->span) { dc.refs[0].vertex_id = e->lo; dc.refs[0].base_index = base_index; }
+            dc.refs_lazy = lazy; dc.refs_lazy_lo = e->lo; dc.refs_lazy_base = base_index;
+            if (!lazy)
+                for (u32 i = 1; i < e->span; i++) { dc.refs[i].vertex_id = e->lo + i; dc.refs[i].base_index = base_index; }
             rsx_vertex_fetch_plan_prepare_ex(&dc.fetch_plan, dc.refs, dc.n_refs, 1);
             u64 vc_content = 0;
             eng_vc_entry* ve = eng_vc_probe(layout, &vc_content);
@@ -4010,11 +4240,13 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
                 ve->last_frame = g.frames;
                 dc.vbuf = ve->vbuf; dc.vbuf_hit = 1; dc.n_verts = dc.n_refs;
                 e->last_frame = g.frames;
+                e->vc_hint = (u32)(ve - s_vc);
                 s_ic_hit = 1; ds_ic_hit++; ds_vc_hit++;
                 if (eng_ds_enabled()) { ds.refs += dc.n_source_refs; ds.uniq += dc.n_refs; }
                 return;
             }
             /* The vertices changed: the whole way, as if nothing were cached. */
+            dc.refs_lazy = 0;
             dc.n_refs = dc.n_source_refs = 0; dc.refs_remapped = 0;
         }
         if (s_ic_cur) ds_ic_miss++;
@@ -5205,13 +5437,15 @@ static u32 sink_bind_textures_full(const u32* target_slots, u32 n_targets,
  * (set by the draw that made the entry, earlier in the same frame).
  * =2 runs the full binder as well on every hit, compares and reports. */
 #define ENG_TM_N 64u
+#define ENG_TM_MAX 4096u
 typedef struct {
     u32 frame, world, icon_gen, fp_reads, n_key, mask;
     u32 key[RSX_BE_MAX_TEXTURES * 9u];
     u32 textures[RSX_BE_MAX_TEXTURES];
     rsx_be_sampler_desc samplers[RSX_BE_MAX_TEXTURES];
 } eng_tm_entry;
-static eng_tm_entry s_tm[ENG_TM_N];
+static eng_tm_entry* s_tm;             /* ENG_TM_N entries, or PS3RECOMP_ENG_TEX_MEMO_N */
+static u32 s_tm_n;                     /* the larger size, 0 = not asked for */
 static int s_tm_mode = -1;
 static u64 s_tm_bad, s_tm_checked;
 
@@ -5224,6 +5458,13 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
         const char* e = getenv("PS3RECOMP_ENG_TEX_MEMO");
         s_tm_mode = e ? atoi(e) : 1;
         if (s_tm_mode < 0 || s_tm_mode > 2) s_tm_mode = 1;
+        const char* n = getenv("PS3RECOMP_ENG_TEX_MEMO_N");
+        u32 want = n ? (u32)atoi(n) : 0u;
+        if (want > ENG_TM_MAX) want = ENG_TM_MAX;
+        while (want & (want - 1u)) want &= want - 1u;      /* a power of two */
+        if (want <= ENG_TM_N) want = 0;
+        s_tm = (eng_tm_entry*)calloc(want ? want : ENG_TM_N, sizeof *s_tm);
+        if (s_tm) s_tm_n = want; else s_tm_mode = 0;
     }
     if (!s_tm_mode)
         return sink_bind_textures_full(target_slots, n_targets, current_zslot, textures, samplers);
@@ -5243,7 +5484,10 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
         for (u32 k = 0; k < 9u; k += 1u) h = (h ^ key[nk + k]) * 0x100000001B3ull;
         nk += 9u;
     }
-    eng_tm_entry* e = &s_tm[(u32)(h ^ (h >> 29)) & (ENG_TM_N - 1u)];
+    /* The larger table only in the "on" half of an in-run A/B; an entry is
+     * checked against its whole key, so either index is safe at any time. */
+    const u32 tm_n = (s_tm_n && eng_rc_live(2)) ? s_tm_n : ENG_TM_N;
+    eng_tm_entry* e = &s_tm[(u32)(h ^ (h >> 29)) & (tm_n - 1u)];
     const int hit = e->world == s_tex_world && e->frame == g.frames && e->icon_gen == s_icon_gen &&
                     e->fp_reads == fp_reads && e->n_key == nk &&
                     !memcmp(e->key, key, nk * sizeof(u32));
@@ -5379,6 +5623,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
     /* The cache hands over a buffer of unique vertices for an indexed draw;
      * one that ended up non-indexed needs dc.verts after all. */
     if (dc.vbuf_hit && !indexed) {
+        dc_refs_materialize();
         if (!dc_reserve_verts((u64)dc.n_refs * dc.layout.stride) ||
             !rsx_vertex_fetch_all(&dc.fetch_plan, dc.refs, dc.n_refs, dc.verts)) {
             eng_drop("fetch", prim); return; }
@@ -6427,6 +6672,7 @@ presented:;
               fprintf(stderr, "[rsx engine] world mark: frame %u, %u draws -> %s\n", g.frames, g.guest_draws, mark); } } }
     g.frames++;
     s_icon_gen = rsx_button_icons_frame();
+    eng_rc_stat_frame(g.guest_draws);
     eng_ds_frame_end(g.guest_draws);
     g.last_guest_draws = g.guest_draws;
     g.guest_draws = 0;
