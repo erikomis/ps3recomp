@@ -20,6 +20,7 @@
 #include "spu_slot_verify.h" /* resident code slot word check (dispatch) */
 #include "spu_lockstep.h"
 #include "spu_llar_park.h" /* SPU_LLAR_PARK: the polling SPU's bounded sleep */
+#include "../../libs/video/rsx_ab.h" /* PS3RECOMP_AB_PERIOD: in-run A/B of SPU_CH_GENWAIT and SPU_LLAR_PARK */
 #include "spu_interp.h"    /* spu_lifted_fn / spu_lifted_lookup -- defined below */
 #include "ps3emu/ps3_ftrace.h"
 #include "ps3emu/ps3_toggles.h"   /* PS3_TOGGLE_FILE: live knobs */
@@ -735,7 +736,7 @@ static __attribute__((noinline)) void spu_llar_pause(spu_context* ctx, uint32_t 
         if (s_llar_stat) __atomic_fetch_add(&s_llar_n_spin, 1ul, __ATOMIC_RELAXED);
     }
 #if SPU_LLAR_PARK_AVAILABLE   /* spu_llar_park.h; where it is not, SPU_LLAR_PARK is the yield */
-    else if (s_llar_park) {
+    else if (s_llar_park && rsx_ab_on()) {   /* PS3RECOMP_AB_PERIOD: the off half yields */
         const int pr = spu_llar_park_wait(ctx, ea, 1);
         const int slept = pr != 0, woke = pr == 2;
         if (s_llar_stat) {
@@ -1556,7 +1557,7 @@ static int spu_ch_park(spu_context* ctx, uint32_t channel)
             fprintf(stderr, "[spu-chwait] parks=%lu found-by-re-poll=%lu\n", n, __atomic_load_n(&s_chw_late, __ATOMIC_RELAXED));
     }
 #ifndef _WIN32
-    if (gw) {
+    if (gw && rsx_ab_on()) {   /* PS3RECOMP_AB_PERIOD: the off half takes the legacy park below */
         ps3_condvar* cv = ps3_cv((CONDITION_VARIABLE*)&ctx->ch_wait_cv);
         if (cv) {
             pthread_mutex_lock(&cv->m);

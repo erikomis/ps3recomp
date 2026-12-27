@@ -823,6 +823,7 @@ static u32 s_fifo_getoff;   /* tentative: defined below */
  * time from an event to the loop serving it).
  * -----------------------------------------------------------------------*/
 #include "gcm_doorbell.h"
+#include "rsx_ab.h"   /* PS3RECOMP_AB_PERIOD */
 #ifndef _WIN32
 #include <sys/resource.h>   /* getrusage: the stats line's CPU figure */
 #endif
@@ -913,7 +914,7 @@ static void gcm_db_stats_line(int on, u64 now)
 void cellGcm_frameclock_wait(unsigned poll_us, unsigned until_tick_us)
 {
     gcm_db_cfg();
-    const int on = ps3_toggle_get("PS3_GCM_DOORBELL", s_db_env) > 0;
+    const int on = ps3_toggle_get("PS3_GCM_DOORBELL", s_db_env) > 0 && rsx_ab_on();   /* PS3RECOMP_AB_PERIOD: off half polls */
     const u64 t0 = s_db_stats_s ? get_timestamp_ns() : 0;
     unsigned why = 0;
     int slept = 1;

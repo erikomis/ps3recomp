@@ -53,6 +53,7 @@
 #include <vulkan/vulkan.h>
 
 #include "rsx_vulkan_backend.h"
+#include "rsx_ab.h"   /* PS3RECOMP_AB_PERIOD: [RSX FPS] lines carry ab=1/0/- */
 
 #include "rsx_tex_filter.h"
 #include "rsx_vertex_fetch.h"
@@ -3165,9 +3166,17 @@ static void vk_fps_report(int final)
 {
     const double now = vk_now_seconds();
     if (final ? (s_vk.fps.guest == 0 && s_vk.fps.displayed == 0) : now - s_vk.fps.epoch < 1.0) return;
+    const double ep = s_vk.fps.epoch;
     MetalFrameRateSample r = metal_frame_rate_sample(&s_vk.fps, now);
-    fprintf(stderr, "[RSX FPS] display=%.2f guest=%.2f avg_ms=%.2f p95_ms=%.2f max_ms=%.2f age_s=%.2f clock=host_present_call window=%d\n",
-            r.display_fps, r.guest_fps, r.average_ms, r.p95_ms, r.worst_ms, r.age_seconds, s_vk.windowed && s_vk.swapchain ? 1 : 0);
+    /* PS3RECOMP_AB_PERIOD: which half of the in-run A/B this window sat in
+     * (1 on, 0 off, - it straddled a flip); nothing when the A/B is off. */
+    char ab[8] = "";
+    if (rsx_ab_period() > 0.0) {
+        const int a0 = rsx_ab_phase_at(ep), a1 = rsx_ab_phase_at(now);
+        snprintf(ab, sizeof ab, " ab=%c", a0 != a1 ? '-' : a0 ? '1' : '0');
+    }
+    fprintf(stderr, "[RSX FPS] display=%.2f guest=%.2f avg_ms=%.2f p95_ms=%.2f max_ms=%.2f age_s=%.2f clock=host_present_call window=%d%s\n",
+            r.display_fps, r.guest_fps, r.average_ms, r.p95_ms, r.worst_ms, r.age_seconds, s_vk.windowed && s_vk.swapchain ? 1 : 0, ab);
 }
 
 static void vk_dump_ppm(const unsigned char* rgba)
