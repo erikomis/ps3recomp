@@ -35,6 +35,7 @@
 #endif
 
 #include "win32_compat.h"
+#include "../memory/vm_wtrack_hooks.h"   /* PS3RECOMP_ENG_WTRACK: protection changes in the guest arena go through it */
 
 #include <errno.h>
 #include <signal.h>
@@ -1476,7 +1477,7 @@ LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect)
     }
     if (type & MEM_COMMIT) {
         if (!address) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
-        if (mprotect((void*)a0, sz, prot) != 0) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
+        if (vm_wtrack_mprotect((void*)a0, sz, prot) != 0) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
         return (LPVOID)a0;
     }
     SetLastError(ERROR_INVALID_PARAMETER);
@@ -1504,7 +1505,7 @@ BOOL VirtualFree(LPVOID address, SIZE_T size, DWORD type)
     if (type & MEM_DECOMMIT) {
         uintptr_t a0 = (uintptr_t)address & ~(pg - 1);
         size_t    sz = (((uintptr_t)address + size + pg - 1) & ~(pg - 1)) - a0;
-        if (mprotect((void*)a0, sz, PROT_NONE) != 0) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (vm_wtrack_mprotect((void*)a0, sz, PROT_NONE) != 0) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
         madvise((void*)a0, sz, MADV_DONTNEED);
         return TRUE;
     }
@@ -1518,7 +1519,7 @@ BOOL VirtualProtect(LPVOID address, SIZE_T size, DWORD protect, DWORD* old)
     uintptr_t a0 = (uintptr_t)address & ~(pg - 1);
     size_t    sz = (((uintptr_t)address + size + pg - 1) & ~(pg - 1)) - a0;
     if (old) *old = PAGE_READWRITE;
-    if (mprotect((void*)a0, sz, prot_of(protect)) != 0) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (vm_wtrack_mprotect((void*)a0, sz, prot_of(protect)) != 0) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 

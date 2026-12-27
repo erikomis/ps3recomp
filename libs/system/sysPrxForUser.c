@@ -10,6 +10,7 @@
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include <ps3emu/guest_call.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_write32: translate + byte-swap */
+#include "../../runtime/memory/vm_wtrack_hooks.h"   /* PS3RECOMP_ENG_WTRACK: vm_wtrack_pin before a kernel write into guest memory */
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -1052,6 +1053,7 @@ s32 sys_get_random_number(void* buf, u64 size)
     /* Use /dev/urandom on Unix */
     FILE* f = fopen("/dev/urandom", "rb");
     if (f) {
+        vm_wtrack_pin(buf, (size_t)size);   /* PS3RECOMP_ENG_WTRACK */
         fread(buf, 1, (size_t)size, f);
         fclose(f);
     } else {

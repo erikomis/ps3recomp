@@ -7,6 +7,7 @@
 
 #include "cellFsUtility.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host pointer */
+#include "../../runtime/memory/vm_wtrack_hooks.h"   /* PS3RECOMP_ENG_WTRACK: vm_wtrack_pin before a kernel write into guest memory */
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -64,6 +65,7 @@ s32 cellFsUtilReadFile(const char* path, void* buf, u64 bufSize, u64* bytesRead)
     FILE* f = fopen(path, "rb");
     if (!f) return (s32)CELL_FS_UTIL_ERROR_NOT_FOUND;
 
+    vm_wtrack_pin(buf, (size_t)bufSize);   /* PS3RECOMP_ENG_WTRACK */
     size_t n = fread(buf, 1, (size_t)bufSize, f);
     fclose(f);
 

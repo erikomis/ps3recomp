@@ -472,6 +472,7 @@ int64_t sys_fs_read(ppu_context* ctx)
      * as a read error on every movie and never decoded a frame -- solid green
      * video. ppu_fs.cpp fs_prefault is the same fix for cellFs. */
     if (size) vm_commit(buf_addr, (uint32_t)size);
+    vm_wtrack_pin(buf, (size_t)size);   /* PS3RECOMP_ENG_WTRACK (vm_commit unprotects too; this says so) */
     size_t nread = fread(buf, 1, (size_t)size, f->fp);
 
     /* PS3_FSTRACE=<n>: every nth read, the fd and the file offset it came from.

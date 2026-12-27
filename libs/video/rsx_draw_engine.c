@@ -40,6 +40,9 @@
 #include "../../include/ps3emu/ps3_toggles.h"   /* PS3_TOGGLE_FILE: live knobs */
 #include "../../include/ps3emu/ps3_ftrace.h"    /* PS3_FTRACE: compile / texture spans */
 #include "rsx_ab.h"   /* PS3RECOMP_AB_PERIOD: the RSXCPU knobs below */
+#include "rsx_wtrack.h"        /* PS3RECOMP_ENG_WTRACK: guest write tracking for the content hashes */
+static int s_wt_mode;          /* PS3RECOMP_ENG_WTRACK: -1 until read (defined with eng_wtrack below) */
+static int eng_wtrack(void);
 
 /* Knobs PS3_TOGGLE_FILE can change while the game runs (their watchers only
  * store; the RSX thread reads). */
@@ -265,6 +268,7 @@ typedef struct {
     u32 depth;                  /* slices of a 3D texture, else 1 */
     u8 icon_atlas;              /* the button-prompt atlas (rsx_button_icons.c) */
     u32 icon_gen;               /* the glyph set it was drawn with */
+    u32 wt;                     /* PS3RECOMP_ENG_WTRACK: content_hash was a full hash with every page read-only since stamp <= wt */
 } eng_texture;
 
 /* rsx_button_icons: the glyph set of this frame, and whether the upload
@@ -1883,7 +1887,23 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
         }
         const u32 span = e->span;
         if (!span) return 0;
+        /* ---- PS3RECOMP_ENG_WTRACK (rsx_wtrack.h) ----
+         * Nothing wrote the texture's pages since its last full hash -- no
+         * check at all. Pages read-only but not yet vouched for: the full
+         * hash now, which then vouches. WT_ARM_ONLY (the off half of an
+         * in-run A/B): the check as before; a full hash it makes anyway
+         * still vouches or protects. */
+        const int t_wtm = (s_wt_mode != 0 && e->handle && e->last_hash_frame != g.frames) ? eng_wtrack() : 0;
+        const u8* t_src = NULL; u32 t_m = 0; int t_ok = 0;
+        if (t_wtm) {
+            t_src = eng_guest_ptr(NULL, location, offset, span);
+            t_m = t_src ? wt_stamp(t_src, t_src + span) : 0;
+            t_ok = t_wtm != WT_ARM_ONLY && t_m && e->wt && t_m <= e->wt;
+            if (t_ok && t_wtm == 1) { e->last_hash_frame = g.frames; s_wt.n_reuse++; s_wt.n_reuse_bytes += span; }
+        }
+        /* ---- end WTRACK ---- */
         if (e->handle && e->last_hash_frame != g.frames) {
+            const u32 t_g = s_wt.G;     /* WTRACK: before the hash, t_m is no newer */
             /* Every cached texture used to be hashed in full every frame:
              * ~950 textures, 88 MB, 2.5 ms of the RSX thread a frame in New
              * Marais, for 4 that changed. Now a sparse check every frame and
@@ -1894,20 +1914,31 @@ static u32 eng_texture_slot_impl(u32 location, u32 offset, u32 fmt, u32 w, u32 h
             const int full_always = __atomic_load_n(&s_texhash_full, __ATOMIC_RELAXED);
             /* Due by age, not by (frame + slot) & 7: a texture sampled only on
              * alternate frames could miss its turn for ever. */
-            const int full = full_always || span <= 16384u || g.frames - e->last_full_frame >= 8u;
-            int readable = 0;
+            const int full = full_always || span <= 16384u || g.frames - e->last_full_frame >= 8u ||
+                             (t_wtm && t_wtm != WT_ARM_ONLY && t_m);   /* WTRACK: read-only pages; a full hash vouches (or =2 checks) */
+            int readable = 0, t_full = 0;
             const u64 th0 = eng_ds_enabled() ? eng_ds_now() : 0;
             const u64 sparse = eng_texture_sparse_hash(location, offset, span, &readable);
             u64 hash = e->content_hash;
             if (readable && (full || sparse != e->sparse_hash)) {
                 hash = eng_texture_content_hash(location, offset, span, &readable);
                 e->last_full_frame = g.frames;
+                t_full = 1;
             }
             if (th0) { ds_th_ns += eng_ds_now() - th0; ds_th_count++;
                        ds_th_bytes += (full || sparse != e->sparse_hash) ? span : span / 32u;
                        ds_th_changed += readable && hash != e->content_hash; }
             e->last_hash_frame = g.frames;
             if (readable) e->sparse_hash = sparse;
+            if (t_wtm && readable) {    /* ---- WTRACK ---- */
+                if (t_ok && hash != e->content_hash && s_wt.n_missed++ < 32)   /* =2 */
+                    fprintf(stderr, "[wtrack] MISSED texture change: frame %u, location %u offset 0x%08x, %u bytes\n",
+                            g.frames, location, offset, span);
+                if (t_ok) { s_wt.n_reuse++; s_wt.n_reuse_bytes += span; } else if (t_full) { s_wt.n_hash++; s_wt.n_hash_bytes += span; }
+                if (hash != e->content_hash) e->wt = 0;
+                else if (t_m && t_full) e->wt = t_g;             /* a full hash with every page read-only */
+                else if (!t_m && t_full && t_src) (void)wt_protect(t_src, t_src + span);
+            }
             if (readable && hash != e->content_hash) {
                 const uint64_t ft_u0 = PS3_FT_ON() ? ps3_ft_now() : 0;
                 const u32 fresh = eng_texture_upload(location, offset, fmt, w, h,
@@ -3483,6 +3514,31 @@ static inline int eng_rc_live(int knob) { return eng_rc_phase() && (s_rc_only < 
 /* Switches added after PS3RECOMP_AB_SCOPE: the clock's half, sampled once a
  * frame (a draw never sees a flip), whatever the scope. */
 static inline int eng_ab_new(void) { (void)eng_rc_phase(); return s_rc_clock; }
+/* PS3RECOMP_ENG_WTRACK (rsx_wtrack.h): 1 reuse, 2 verify, in the "on" half of
+ * an in-run A/B (eng_ab_new); WT_ARM_ONLY in the "off" half: blocks are
+ * protected and entries vouched for in both halves, a hash is skipped only in
+ * the on half. */
+static int s_wt_mode = -1;
+static int eng_wtrack(void)
+{
+    if (__builtin_expect(s_wt_mode < 0, 0)) s_wt_mode = wt_init();
+    return s_wt_mode ? (eng_ab_new() ? s_wt_mode : WT_ARM_ONLY) : 0;
+}
+/* The [wtrack] lines, every PS3RECOMP_ENG_RSXCPU_STAT seconds (10 if unset),
+ * after g.frames moved: the reuse/hash/fault totals and the per-frame rates. */
+static void eng_wt_frame_end(void)
+{
+    wt_frame(g.frames);
+    static int secs = -1; static u64 t_last; static u32 f_last;
+    if (__builtin_expect(secs < 0, 0)) { const char* e = getenv("PS3RECOMP_ENG_RSXCPU_STAT"); secs = e ? atoi(e) : 0; if (secs <= 0) secs = 10; }
+    struct timespec mt; clock_gettime(CLOCK_MONOTONIC, &mt);
+    const u64 now = (u64)mt.tv_sec * 1000000000ull + (u64)mt.tv_nsec;
+    if (!t_last) { t_last = now; f_last = g.frames; return; }
+    if (now - t_last < (u64)secs * 1000000000ull) return;
+    wt_stats_line();
+    wt_rates_line(g.frames - f_last);
+    t_last = now; f_last = g.frames;
+}
 #define ENG_RC_KNOB(fn, name, knob)                                                   \
     static int fn##_v = -1;                                                           \
     static inline int fn(void)                                                        \
@@ -3559,6 +3615,7 @@ typedef struct {
     u32 vbuf, bytes, n, stride;
     u32 last_frame, seen_frame, skip_until;
     u8 seen, changes, sparse_ok;
+    u32 wt;                      /* PS3RECOMP_ENG_WTRACK: `content` was hashed with every page read-only since stamp <= wt (0: no) */
 } eng_vc_entry;
 #define ENG_VC_SIZE   65536u
 #define ENG_VC_BUDGET (512ull << 20)
@@ -3757,8 +3814,40 @@ static eng_vc_entry* eng_vc_probe(const rsx_vertex_layout_plan* layout, u64* con
         for (i++; i < nr && lo[i] <= a1 + 64; i++) if (hi[i] > a1) a1 = hi[i];
         lo[nm] = a0; hi[nm] = a1; nm++;
     }
+    /* ---- PS3RECOMP_ENG_WTRACK (rsx_wtrack.h) ----
+     * Newest read-only stamp over the spans' pages (0 if any may be written).
+     * Nothing wrote them since `content` was hashed: reuse it (=2: check it).
+     * Read-only but not vouched for: the full hash below vouches, so the
+     * sampled check is not taken (WT_ARM_ONLY keeps it: the off half). */
+    const int wtm = s_wt_mode ? eng_wtrack() : 0;
+    u32 wt_m = 0, wt_g = 0; u64 wt_nb = 0;
+    if (wtm) {
+        for (u32 i = 0; i < nm; i++) wt_nb += (u64)(hi[i] - lo[i]);
+        for (u32 i = 0; i < nm; i++) {
+            const u32 st = wt_stamp(lo[i], hi[i]);
+            if (!st) { wt_m = 0; break; }
+            if (st > wt_m) wt_m = st;
+        }
+        if (wtm != WT_ARM_ONLY && wt_m && e->wt && e->seen && wt_m <= e->wt) {
+            s_wt.n_reuse++; s_wt.n_reuse_bytes += wt_nb;
+            if (wtm == 1) { *content = e->content; return e; }
+            u64 cf = 0x51ED270B27A3F5E1ull;                     /* =2: check */
+            for (u32 i = 0; i < nm; i++) cf = eng_hash_span(lo[i], (u64)(hi[i] - lo[i]), cf);
+            if (cf != e->content) {
+                if (s_wt.n_missed++ < 32)
+                    fprintf(stderr, "[wtrack] MISSED vertex change: frame %u draw %u key %016llx, %u spans, %llu bytes\n",
+                            g.frames, g.guest_draws, (unsigned long long)e->key, nm, (unsigned long long)wt_nb);
+                e->wt = 0;
+            }
+            ds_vc_hashed += wt_nb;
+            *content = cf;
+            return e;
+        }
+        wt_g = s_wt.G;                                      /* before the hash: wt_m is no newer */
+    }
+    /* ---- end WTRACK ---- */
     /* PS3RECOMP_ENG_VC_SPARSE: a resident entry, not on its full frame. */
-    const int sp_mode = eng_vsparse();
+    const int sp_mode = (wtm && wtm != WT_ARM_ONLY && wt_m) ? 0 : eng_vsparse();   /* WTRACK: the full hash vouches */
     u64 sp = 0x6A09E667F3BCC908ull;
     if (sp_mode) {
         for (u32 i = 0; i < nm; i++) sp = eng_sparse_span(lo[i], (u64)(hi[i] - lo[i]), sp);
@@ -3785,6 +3874,12 @@ static eng_vc_entry* eng_vc_probe(const rsx_vertex_layout_plan* layout, u64* con
     for (u32 i = 0; i < nm; i++) {
         c = eng_hash_span(lo[i], (u64)(hi[i] - lo[i]), c);
         ds_vc_hashed += (u64)(hi[i] - lo[i]);
+    }
+    if (wtm) {                  /* ---- WTRACK: vouch, or make the pages of stable resident bytes read-only ---- */
+        s_wt.n_hash++; s_wt.n_hash_bytes += wt_nb;
+        e->wt = (wt_m && e->seen && c == e->content) ? wt_g : 0;
+        if (!wt_m && e->vbuf && e->seen && c == e->content)
+            for (u32 i = 0; i < nm; i++) if (!wt_protect(lo[i], hi[i])) break;
     }
     if (sp_mode) {
         s_vsp_full++;
@@ -3845,6 +3940,7 @@ typedef struct {
     u32 last_frame, seen_frame, skip_until;
     u32 vc_hint;                 /* PS3RECOMP_ENG_VC_PREFETCH: the vertex cache slot of the last hit */
     u8 seen, changes, sparse_ok;
+    u32 wt;                      /* PS3RECOMP_ENG_WTRACK, as eng_vc_entry's */
 } eng_ic_entry;
 #define ENG_IC_SIZE   16384u
 #define ENG_IC_BUDGET (128ull << 20)
@@ -3940,7 +4036,35 @@ static eng_ic_entry* eng_ic_probe(const rsx_dsp_index_array* ia, u32 ia_loc, int
     }
     if (!e) return NULL;
     if (e->ibuf && eng_vc_prefetch()) __builtin_prefetch(&s_vc[e->vc_hint & (ENG_VC_SIZE - 1u)]);
-    const int sp_mode = eng_vsparse();
+    /* ---- PS3RECOMP_ENG_WTRACK (rsx_wtrack.h): as in eng_vc_probe ---- */
+    const int wtm = s_wt_mode ? eng_wtrack() : 0;
+    u32 wt_m = 0, wt_g = 0; u64 wt_nb = 0;
+    if (wtm) {
+        for (u32 b = 0; b < dc.n_idx; b++) wt_nb += run_bytes[b];
+        for (u32 b = 0; b < dc.n_idx; b++) {
+            const u32 st = wt_stamp(runs[b], runs[b] + run_bytes[b]);
+            if (!st) { wt_m = 0; break; }
+            if (st > wt_m) wt_m = st;
+        }
+        if (wtm != WT_ARM_ONLY && wt_m && e->wt && e->seen && wt_m <= e->wt) {
+            s_wt.n_reuse++; s_wt.n_reuse_bytes += wt_nb;
+            if (wtm == 1) { *content = e->content; return e; }
+            u64 cf = 0x2B992DDFA23249D6ull;                     /* =2: check */
+            for (u32 b = 0; b < dc.n_idx; b++) cf = eng_hash_span(runs[b], run_bytes[b], cf);
+            if (cf != e->content) {
+                if (s_wt.n_missed++ < 32)
+                    fprintf(stderr, "[wtrack] MISSED index change: frame %u draw %u key %016llx, %u runs, %llu bytes\n",
+                            g.frames, g.guest_draws, (unsigned long long)e->key, dc.n_idx, (unsigned long long)wt_nb);
+                e->wt = 0;
+            }
+            ds_ic_hashed += wt_nb;
+            *content = cf;
+            return e;
+        }
+        wt_g = s_wt.G;
+    }
+    /* ---- end WTRACK ---- */
+    const int sp_mode = (wtm && wtm != WT_ARM_ONLY && wt_m) ? 0 : eng_vsparse();   /* WTRACK: the full hash vouches */
     u64 sp = 0x3C6EF372FE94F82Bull;
     if (sp_mode) {
         for (u32 b = 0; b < dc.n_idx; b++) sp = eng_sparse_span(runs[b], run_bytes[b], sp);
@@ -3965,6 +4089,12 @@ static eng_ic_entry* eng_ic_probe(const rsx_dsp_index_array* ia, u32 ia_loc, int
     }
     u64 c = 0x2B992DDFA23249D6ull;
     for (u32 b = 0; b < dc.n_idx; b++) { c = eng_hash_span(runs[b], run_bytes[b], c); ds_ic_hashed += run_bytes[b]; }
+    if (wtm) {                  /* ---- WTRACK: as in eng_vc_probe ---- */
+        s_wt.n_hash++; s_wt.n_hash_bytes += wt_nb;
+        e->wt = (wt_m && e->seen && c == e->content) ? wt_g : 0;
+        if (!wt_m && e->ibuf && e->seen && c == e->content)
+            for (u32 b = 0; b < dc.n_idx; b++) if (!wt_protect(runs[b], runs[b] + run_bytes[b])) break;
+    }
     if (sp_mode) {
         s_vsp_full++;
         if (e->seen && e->content == c) { e->sparse = sp; e->sparse_ok = 1; } else e->sparse_ok = 0;
@@ -6733,6 +6863,7 @@ presented:;
               done = 1; FILE* f = fopen(mark, "w"); if (f) fclose(f);
               fprintf(stderr, "[rsx engine] world mark: frame %u, %u draws -> %s\n", g.frames, g.guest_draws, mark); } } }
     g.frames++;
+    if (s_wt_mode > 0) eng_wt_frame_end();     /* PS3RECOMP_ENG_WTRACK */
     s_icon_gen = rsx_button_icons_frame();
     eng_rc_stat_frame(g.guest_draws);
     eng_ds_frame_end(g.guest_draws);

@@ -23,6 +23,7 @@
 #include "ps3emu/nid.h"      /* ps3_compute_nid */
 #include "ps3emu/guest_call.h" /* ps3_invoke_guest: AIO completion is a guest OPD */
 #include "sdata_decrypt.h"   /* SDATA/EDAT (NPD) decryption for cellFsSdataOpen */
+#include "../memory/vm_wtrack_hooks.h"   /* PS3RECOMP_ENG_WTRACK: vm_wtrack_pin before a kernel write into guest memory */
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>    /* trace timestamps */
@@ -393,6 +394,7 @@ static void cellFsClose(ppu_context* ctx)
 static inline void fs_prefault(uint32_t buf, uint64_t len)
 {
     if (!vm_base || !len) return;
+    vm_wtrack_pin(vm_base + buf, (size_t)len);   /* PS3RECOMP_ENG_WTRACK: no read-only page under the fread */
     volatile uint8_t* p = (volatile uint8_t*)(vm_base + buf);
     for (uint64_t o = 0; o < len; o += 0x1000) p[o] = p[o];
     p[len - 1] = p[len - 1];

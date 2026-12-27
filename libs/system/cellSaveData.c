@@ -701,6 +701,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         }
         size_t read_size = (size_t)set->fileSize;
         if (read_size > set->fileBufSize) read_size = set->fileBufSize;
+        vm_wtrack_pin(set->fileBuf, read_size);   /* PS3RECOMP_ENG_WTRACK (vm.h): the commit at the struct read may be long ago */
         size_t got = fread(set->fileBuf, 1, read_size, fp);
         int failed = ferror(fp);
         if (fclose(fp) != 0) failed = 1;

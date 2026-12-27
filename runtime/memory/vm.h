@@ -118,6 +118,8 @@ static inline uint32_t vm_host_page_size(void)
  * -----------------------------------------------------------------------*/
 extern uint8_t* vm_base;
 
+#include "vm_wtrack_hooks.h"   /* PS3RECOMP_ENG_WTRACK: vm_wtrack_pin, the protection hook */
+
 #ifndef _WIN32
 /* mprotect over the host pages covering [addr, addr+size). */
 static inline int vm__mprotect_pages(uint32_t addr, uint32_t size, int prot)
@@ -125,7 +127,7 @@ static inline int vm__mprotect_pages(uint32_t addr, uint32_t size, int prot)
     uint64_t pg = vm_host_page_size();
     uint64_t a0 = (uint64_t)addr & ~(pg - 1u);
     uint64_t a1 = ((uint64_t)addr + size + pg - 1u) & ~(pg - 1u);
-    return mprotect(vm_base + a0, (size_t)(a1 - a0), prot);
+    return vm_wtrack_mprotect(vm_base + a0, (size_t)(a1 - a0), prot);   /* PS3RECOMP_ENG_WTRACK */
 }
 #endif
 

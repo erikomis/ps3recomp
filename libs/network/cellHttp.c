@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
+#include "../../runtime/memory/vm_wtrack_hooks.h"   /* PS3RECOMP_ENG_WTRACK: vm_wtrack_pin before a kernel write into guest memory */
 
 /* ---------------------------------------------------------------------------
  * Platform socket abstraction
@@ -711,6 +712,7 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
         if (want == 0)
             break;
 
+        vm_wtrack_pin((char*)buf + filled, want);   /* PS3RECOMP_ENG_WTRACK (ignored unless in the guest arena) */
         int n = recv(t->sock, (char*)buf + filled, (int)want, 0);
         if (n < 0) {
             /* Error - if we already have some data, return it */

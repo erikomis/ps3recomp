@@ -7,6 +7,7 @@
 
 #include "cellSsl.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 -- out-params are guest EAs */
+#include "../../runtime/memory/vm_wtrack_hooks.h"   /* PS3RECOMP_ENG_WTRACK: vm_wtrack_pin before a kernel write into guest memory */
 #include <stdio.h>
 #include <string.h>
 
@@ -126,6 +127,7 @@ s32 cellSslGetRandomNumber(u8* buf, u32 size)
 #else
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd >= 0) {
+        vm_wtrack_pin(buf, size);   /* PS3RECOMP_ENG_WTRACK (ignored unless buf is in the guest arena) */
         read(fd, buf, size);
         close(fd);
     } else {
