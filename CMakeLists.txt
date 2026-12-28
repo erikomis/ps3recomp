@@ -382,7 +382,10 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         # Every configuration but Debug, including none: a port configured
         # without CMAKE_BUILD_TYPE compiled the whole runtime at -O0 (the
         # Resistance port found it).
-        $<$<NOT:$<CONFIG:Debug>>:-O2>
+        $<$<NOT:$<CONFIG:Debug>>:-O3>
+        $<$<NOT:$<CONFIG:Debug>>:-fomit-frame-pointer>
+        $<$<NOT:$<CONFIG:Debug>>:-fno-math-errno>
+        $<$<NOT:$<CONFIG:Debug>>:-fno-trapping-math>
     )
     # SSE4.1 (any x86-64 since ~2008): pshufb/blendv for spu_shufb, the
     # hottest SPU op in lifted audio code. Probed rather than assumed: recent
