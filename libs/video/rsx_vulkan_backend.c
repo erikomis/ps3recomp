@@ -95,6 +95,9 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_vulkan.h>
 #include <dlfcn.h>
+#if defined(__ANDROID__) || defined(__linux__)
+#include <sys/resource.h>
+#endif
 #endif
 #include "rsx_vk_thread.h"
 #include <stddef.h>
@@ -452,6 +455,7 @@ static int vk_load_wsi_device_functions(void)
  * -------------------------------------------------------------------------*/
 static struct {
     int inited;
+    pthread_mutex_t mu;
     VkPipelineCache cache;
     char path[1024];
     int times;
@@ -459,6 +463,9 @@ static struct {
     double ms_total, ms_max, ms_logged;
     double last_create, last_save, last_log;
 } s_pc;
+
+static int vk_async_pipe_busy(void);
+static void vk_async_pipe_shutdown(void);
 
 static double vk_pc_now(void)
 {
@@ -469,6 +476,7 @@ static double vk_pc_now(void)
 static void vk_pc_init(void)
 {
     if (s_pc.inited || !s_vk.device) return;
+    pthread_mutex_init(&s_pc.mu, NULL);
     s_pc.inited = 1;
     const char* t = getenv("PS3RECOMP_VK_PIPE_TIMES");
     s_pc.times = t && *t && *t != '0';
@@ -530,35 +538,50 @@ static void vk_pc_save(const char* why)
 /* Once a frame: the compile-time line, and the periodic save. */
 static void vk_pc_tick(void)
 {
-    if (!s_pc.inited || s_pc.created == s_pc.created_saved) return;
+    if (!s_pc.inited) return;
+    pthread_mutex_lock(&s_pc.mu);
+    const unsigned created = s_pc.created;
+    const unsigned created_saved = s_pc.created_saved;
+    const unsigned created_logged = s_pc.created_logged;
+    const double ms_total = s_pc.ms_total;
+    const double ms_max = s_pc.ms_max;
+    const double last_create = s_pc.last_create;
+    pthread_mutex_unlock(&s_pc.mu);
+    if (created == created_saved) return;
     const double now = vk_pc_now();
-    if (now - s_pc.last_log >= 30.0 && s_pc.created != s_pc.created_logged) {
+    if (now - s_pc.last_log >= 30.0 && created != created_logged) {
         VK_LOG("pipelines: %u new in %.0f ms (%u in %.0f ms this run, slowest %.1f ms)\n",
-               s_pc.created - s_pc.created_logged, s_pc.ms_total - s_pc.ms_logged,
-               s_pc.created, s_pc.ms_total, s_pc.ms_max);
-        s_pc.created_logged = s_pc.created; s_pc.ms_logged = s_pc.ms_total;
+               created - created_logged, ms_total - s_pc.ms_logged,
+               created, ms_total, ms_max);
+        s_pc.created_logged = created; s_pc.ms_logged = ms_total;
         s_pc.last_log = now;
     }
-    if (now - s_pc.last_save >= 30.0 && now - s_pc.last_create >= 5.0) vk_pc_save("periodic");
+    if (!vk_async_pipe_busy() && now - s_pc.last_save >= 30.0 && now - last_create >= 5.0)
+        vk_pc_save("periodic");
 }
 
 /* Every vkCreateGraphicsPipelines goes through here: cache and timing. */
 static VkResult vk_create_graphics_pipeline(const VkGraphicsPipelineCreateInfo* gci, VkPipeline* out)
 {
-    vk_pc_init();
+    if (!s_pc.inited) vk_pc_init();
     const double t0 = vk_pc_now();
     VkResult r = pvkCreateGraphicsPipelines(s_vk.device, s_pc.cache, 1, gci, NULL, out);
     const double now = vk_pc_now(), ms = (now - t0) * 1e3;
-    s_pc.created++; s_pc.ms_total += ms; s_pc.last_create = now;
+    pthread_mutex_lock(&s_pc.mu);
+    const unsigned n = ++s_pc.created;
+    s_pc.ms_total += ms; s_pc.last_create = now;
     if (ms > s_pc.ms_max) s_pc.ms_max = ms;
-    if (s_pc.times && ms >= 8.0) VK_LOG("pipeline #%u took %.1f ms\n", s_pc.created, ms);
+    pthread_mutex_unlock(&s_pc.mu);
+    if (s_pc.times && ms >= 8.0) VK_LOG("pipeline #%u took %.1f ms\n", n, ms);
     return r;
 }
 
 static void vk_pc_shutdown(void)
 {
+    if (!s_pc.inited) return;
     vk_pc_save("shutdown");
     if (s_pc.cache) pvkDestroyPipelineCache(s_vk.device, s_pc.cache, NULL);
+    pthread_mutex_destroy(&s_pc.mu);
     memset(&s_pc, 0, sizeof s_pc);
 }
 
@@ -5380,6 +5403,7 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
 
 typedef struct vk_eng_pipe {
     int                 used;
+    int                 sync_only;       /* 1: internal copy/pp/fbf pipeline — compile synchronously */
     VkShaderModule      vs, fs;
     rsx_be_render_state rs;
     u32                 nslots, stride, rt_count;
@@ -5389,6 +5413,8 @@ typedef struct vk_eng_pipe {
     u32                 fbf_mask;        /* colour attachments the pixel program reads (vk_fbf_mode) */
     VkPipeline          variant[VK_ENG_TOPOLOGIES];
     VkPipeline          variant_clamp[VK_ENG_TOPOLOGIES];  /* depthClampEnable (set_depth_clamp) */
+    u8                  variant_state[VK_ENG_TOPOLOGIES];       /* 0=empty, 1=pending, 2=ready, 3=failed */
+    u8                  variant_clamp_state[VK_ENG_TOPOLOGIES];
     unsigned long long  vs_key, fs_key;  /* the SPIR-V cache file names (vk_eng_hlsl_key) */
 } vk_eng_pipe;
 
@@ -5431,8 +5457,12 @@ static void vk_pipe_guard_init(void)
     snprintf(s_pg.pending, sizeof s_pg.pending, "%s/pending", s_pg.dir);
     char skip_path[600];
     snprintf(skip_path, sizeof skip_path, "%s/skip.txt", s_pg.dir);
-    FILE* f = fopen(s_pg.pending, "r");
-    if (f) {
+    for (int wi = -1; wi < 4; wi++) {
+        char ppath[620];
+        if (wi < 0) snprintf(ppath, sizeof ppath, "%s", s_pg.pending);
+        else snprintf(ppath, sizeof ppath, "%s.%d", s_pg.pending, wi);
+        FILE* f = fopen(ppath, "r");
+        if (!f) continue;
         unsigned long long v = 0, p = 0;
         char rest[400] = "";
         if (fscanf(f, "%llx %llx", &v, &p) == 2) {
@@ -5445,9 +5475,9 @@ static void vk_pipe_guard_init(void)
                    v, p);
         }
         fclose(f);
-        remove(s_pg.pending);
+        remove(ppath);
     }
-    f = fopen(skip_path, "r");
+    FILE* f = fopen(skip_path, "r");
     if (f) {
         unsigned long long v, p;
         while (s_pg.nskip < VK_PIPE_SKIP_MAX && fscanf(f, "%llx %llx", &v, &p) == 2) {
@@ -6311,6 +6341,7 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
     P->fbf_mask = fbf_mask;
     P->used = 1;
     if (fbf_mask) {
+        P->sync_only = 1;
         /* A fetching pipeline is proven here, not at its first draw: one that
          * will not build returns 0 and the engine builds the program again
          * without the fetch and takes its copies, where a failure at draw
@@ -6331,40 +6362,28 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
     return slot + 1u;
 }
 
-static void vk_eng_pipeline_release(void* user, u32 pipeline)
+static void vk_eng_pipeline_set_sync(u32 pipeline)
 {
-    (void)user;
-    if (s_eb_pending) vk_eng_flush();
-    vk_eb_wait_inflight();
-    if (!pipeline || pipeline > VK_ENG_MAX_PIPE || !s_epipe[pipeline - 1].used) return;
-    vk_eng_pipe* P = &s_epipe[pipeline - 1];
-    for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++)
-        if (P->variant[t]) pvkDestroyPipeline(s_vk.device, P->variant[t], NULL);
-    for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++)
-        if (P->variant_clamp[t]) pvkDestroyPipeline(s_vk.device, P->variant_clamp[t], NULL);
-    if (P->vs) pvkDestroyShaderModule(s_vk.device, P->vs, NULL);
-    if (P->fs) pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
-    memset(P, 0, sizeof *P);
-    if (s_e2.pipeline == pipeline) s_e2.pipeline = 0;
+    if (pipeline && pipeline <= VK_ENG_MAX_PIPE && s_epipe[pipeline - 1].used)
+        s_epipe[pipeline - 1].sync_only = 1;
 }
 
-/* `clamp`: the per-draw depth clamp of the inFAMOUS engine (set_depth_clamp,
- * NV4097_SET_ZMIN_MAX_CONTROL). depthClampEnable is static pipeline state, so
- * a clamped draw gets its own variant, built the first time it is needed. */
-static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx, int clamp)
+/* ---------------------------------------------------------------------------
+ * Async graphics pipeline compilation (PS3RECOMP_VK_ASYNC_PIPE=1).
+ * Guest pipeline variants are compiled on background worker threads
+ * (PS3RECOMP_VK_ASYNC_THREADS, default 2) while the RSX thread skips the
+ * first 1-2 frames of that draw instead of stalling 20-150 ms inside
+ * vkCreateGraphicsPipelines (Adreno libllvm-qgl). Internal copy/postprocess
+ * and framebuffer-fetch pipelines set sync_only=1 and always compile inline.
+ * -------------------------------------------------------------------------*/
+static VkPipeline vk_eng_build_pipeline(
+    const vk_eng_pipe* P, VkRenderPass rp, VkPipelineLayout layout,
+    u32 topo_idx, int clamp, int blendable, int mrt_mode, int worker_id)
 {
-    clamp = clamp && s_vk.depth_clamp_ok;
-    VkPipeline* const slot = clamp ? &P->variant_clamp[topo_idx] : &P->variant[topo_idx];
     static const VkPrimitiveTopology topo[VK_ENG_TOPOLOGIES] = {
         VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
         VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP };
-    if (*slot) return *slot;
-    VkRenderPass rp = vk_eng_render_pass_ex(P->rt_fmt, P->rt_count, 0u, vk_fbf_kind(P));
-    if (!rp || P->nslots > VK_GUEST_ATTRS) return VK_NULL_HANDLE;
-    const VkPipelineLayout layout = P->fbf_mask ? vk_fbf_pipe_layout(P->cube_mask != 0)
-                                                : vk_eng_pipe_layout(P->cube_mask != 0);
-    if (!layout) return VK_NULL_HANDLE;
     const rsx_be_render_state* rs = &P->rs;
 
     VkPipelineShaderStageCreateInfo st[2] = {
@@ -6386,10 +6405,6 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx, int clamp)
     VkPipelineViewportStateCreateInfo vps = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
         .viewportCount = 1, .scissorCount = 1 };
-    /* CULL_FACE FRONT 0x0404 / BACK 0x0405 / FRONT_AND_BACK 0x0408 (front, as
-     * in D3D12 and Metal); FRONT_FACE CCW 0x0901 maps directly: both APIs
-     * judge winding on screen, and the Y flip in the vertex stage makes this
-     * screen the same one D3D's viewport produces. */
     VkPipelineRasterizationStateCreateInfo ras = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
         .depthClampEnable = ((clamp || VK_RS_DEPTH_CLAMP(rs)) && s_vk.depth_clamp_ok) ? VK_TRUE : VK_FALSE,
@@ -6417,35 +6432,14 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx, int clamp)
         .depthCompareOp = vk_gcm_compare(rs->depth_func),
         .stencilTestEnable = rs->stencil_enable ? VK_TRUE : VK_FALSE,
         .front = front, .back = back,
-        /* The bounds themselves are dynamic (vk_eng_set_depth_bounds). */
         .depthBoundsTestEnable = (VK_RS_DEPTH_BOUNDS(rs) && s_vk.depth_bounds_ok) ? VK_TRUE : VK_FALSE,
         .minDepthBounds = 0.0f, .maxDepthBounds = 1.0f };
-    if (VK_RS_DEPTH_BOUNDS(rs) && !s_vk.depth_bounds_ok && !(s_e2.warned & 64u)) {
-        VK_LOG("engine: the device has no depthBounds; the depth bounds test is ignored\n");
-        s_e2.warned |= 64u;
-    }
-    /* nv40 COLOR_MASK: B [0:7], G [8:15], R [16:23], A [24:31], any bit set.
-     * Target A takes COLOR_MASK and BLEND_ENABLE; targets B..D their own
-     * nibble of COLOR_MASK_MRT (A,R,G,B at bits 0..3) and bit of
-     * BLEND_ENABLE_MRT, the hardware rule the Metal backend follows. With A's
-     * state on every target, a light pass that adds into A with B and C
-     * masked off added every light into the G-buffer, and a material pass
-     * that writes B and C's alpha with A's alpha masked left them stale.
-     * PS3RECOMP_VK_MRT_MASK takes the same values as PS3RECOMP_METAL_MRT_MASK:
-     * 1 (default) the hardware rule; 0 target A's state everywhere, the old
-     * behaviour; 2 only a target masked off entirely is off, with per-target
-     * blend. A device without independentBlend keeps A's state everywhere. */
     VkColorComponentFlags wm = 0;
     if ((rs->color_mask >> 16) & 0xFFu) wm |= VK_COLOR_COMPONENT_R_BIT;
     if ((rs->color_mask >>  8) & 0xFFu) wm |= VK_COLOR_COMPONENT_G_BIT;
     if ((rs->color_mask >>  0) & 0xFFu) wm |= VK_COLOR_COMPONENT_B_BIT;
     if ((rs->color_mask >> 24) & 0xFFu) wm |= VK_COLOR_COMPONENT_A_BIT;
-    static int mrt_mode = -1;
-    if (mrt_mode < 0) { const char* e = getenv("PS3RECOMP_VK_MRT_MASK"); mrt_mode = e ? atoi(e) : 1; }
     VkPipelineColorBlendAttachmentState cba[RSX_BE_MAX_COLOR_TARGETS];
-    /* A device without blending on a float target draws it unblended; that is
-     * reported once, never silently. */
-    const int blendable = vk_eng_rt_blendable(P->rt_fmt);
     for (u32 r = 0; r < P->rt_count; r++) {
         VkColorComponentFlags twm = wm;
         int tblend = rs->blend_enable != 0;
@@ -6460,14 +6454,7 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx, int clamp)
             }
             tblend = (rs->blend_mrt >> r) & 1u;
         }
-        if (tblend && !blendable) {
-            tblend = 0;
-            if (!(s_e2.warned & 256u)) {
-                VK_LOG("engine: blending unsupported for colour format %d on this device; drawing unblended\n",
-                       (int)P->rt_fmt);
-                s_e2.warned |= 256u;
-            }
-        }
+        if (tblend && !blendable) tblend = 0;
         cba[r] = (VkPipelineColorBlendAttachmentState){
             .blendEnable = tblend ? VK_TRUE : VK_FALSE,
             .srcColorBlendFactor = vk_gcm_blend_factor(rs->sf_rgb),
@@ -6480,8 +6467,6 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx, int clamp)
     }
     VkPipelineColorBlendStateCreateInfo cb = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        /* Framebuffer fetch without barriers: this pipeline reads its colour
-         * attachments in rasterization order. */
         .flags = (P->fbf_mask && s_vk.roaa_ok) ? (VkPipelineColorBlendStateCreateFlags)VK_ROAA_BLEND_FLAG : 0,
         .attachmentCount = P->rt_count, .pAttachments = cba };
     VkDynamicState dyn[6] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
@@ -6497,19 +6482,13 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx, int clamp)
         .pViewportState = &vps, .pRasterizationState = &ras, .pMultisampleState = &ms,
         .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
         .layout = layout, .renderPass = rp, .subpass = 0 };
-    vk_pipe_guard_init();
-    FILE* pend = NULL;
+
+    char ppath[620];
+    int wrote_pend = 0;
     if (s_pg.dir[0]) {
-        if (vk_pipe_guard_skipped(P->vs_key, P->fs_key)) {
-            static u32 logged;
-            if (logged < 32) {
-                logged++;
-                VK_LOG("pipe guard: vs=%016llx fs=%016llx is on the skip list; its draws drop\n",
-                       P->vs_key, P->fs_key);
-            }
-            return VK_NULL_HANDLE;
-        }
-        pend = fopen(s_pg.pending, "w");
+        if (worker_id < 0) snprintf(ppath, sizeof ppath, "%s", s_pg.pending);
+        else snprintf(ppath, sizeof ppath, "%s.%d", s_pg.pending, worker_id);
+        FILE* pend = fopen(ppath, "w");
         if (pend) {
             fprintf(pend, "%016llx %016llx topo=%u rt=%u fmt=%d cube=0x%x slots=%u stride=%u blend=%u mrt=0x%x mask=0x%x depth=%u/%u stencil=%u zclamp=%d\n",
                     P->vs_key, P->fs_key, (unsigned)topo_idx, (unsigned)P->rt_count, (int)P->rt_fmt,
@@ -6517,26 +6496,277 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx, int clamp)
                     (unsigned)rs->blend_enable, (unsigned)rs->blend_mrt, (unsigned)rs->color_mask,
                     (unsigned)rs->depth_test, (unsigned)rs->depth_write, (unsigned)rs->stencil_enable, clamp);
             fclose(pend);
+            wrote_pend = 1;
         }
     }
-    const double clamp_t0 = clamp ? vk_pc_now() : 0.0;
-    if (vk_create_graphics_pipeline(&gci, slot) != VK_SUCCESS) {
+    VkPipeline out = VK_NULL_HANDLE;
+    if (vk_create_graphics_pipeline(&gci, &out) != VK_SUCCESS) {
         VK_LOG("engine: vkCreateGraphicsPipelines failed\n");
-        *slot = VK_NULL_HANDLE;
+        out = VK_NULL_HANDLE;
+    }
+    if (wrote_pend) remove(ppath);
+    return out;
+}
+
+#ifndef _WIN32
+#define VK_ASYNC_PIPE_CAP 512u
+typedef struct {
+    const vk_eng_pipe* P;
+    VkPipeline*        slot;
+    u8*                st_slot;
+    VkRenderPass       rp;
+    VkPipelineLayout   layout;
+    u32                topo_idx;
+    int                clamp;
+    int                blendable;
+    int                mrt_mode;
+} vk_async_pipe_job;
+
+static struct {
+    int               inited;
+    int               on;
+    int               shutdown;
+    u32               n_workers;
+    pthread_t         workers[4];
+    pthread_mutex_t   mu;
+    pthread_cond_t    cv_work;
+    pthread_cond_t    cv_done;
+    vk_async_pipe_job q[VK_ASYNC_PIPE_CAP];
+    u32               head;
+    u32               tail;
+    u32               inflight;
+    unsigned long long completed;
+    unsigned long long skipped_draws;
+} s_ap;
+
+static void* vk_async_pipe_worker(void* arg)
+{
+    const int wid = (int)(intptr_t)arg;
+#if defined(__ANDROID__) || defined(__linux__)
+    /* Lower priority so background LLVM shader compiles never preempt
+     * the RSX, PPU, or SPU threads. */
+    setpriority(PRIO_PROCESS, 0, 4);
+#endif
+    pthread_mutex_lock(&s_ap.mu);
+    for (;;) {
+        while (!s_ap.shutdown && s_ap.head == s_ap.tail)
+            pthread_cond_wait(&s_ap.cv_work, &s_ap.mu);
+        if (s_ap.shutdown && s_ap.head == s_ap.tail) break;
+        vk_async_pipe_job job = s_ap.q[s_ap.head & (VK_ASYNC_PIPE_CAP - 1u)];
+        s_ap.head++;
+        s_ap.inflight++;
+        pthread_mutex_unlock(&s_ap.mu);
+
+        VkPipeline pipe = vk_eng_build_pipeline(job.P, job.rp, job.layout,
+                                                job.topo_idx, job.clamp,
+                                                job.blendable, job.mrt_mode, wid);
+        if (pipe != VK_NULL_HANDLE) {
+            __atomic_store_n(job.slot, pipe, __ATOMIC_RELEASE);
+            __atomic_store_n(job.st_slot, 2u, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(job.st_slot, 3u, __ATOMIC_RELEASE);
+        }
+
+        pthread_mutex_lock(&s_ap.mu);
+        s_ap.inflight--;
+        s_ap.completed++;
+        if (s_ap.inflight == 0 && s_ap.head == s_ap.tail)
+            pthread_cond_broadcast(&s_ap.cv_done);
+    }
+    pthread_mutex_unlock(&s_ap.mu);
+    return NULL;
+}
+
+static int vk_async_pipe_on(void)
+{
+    if (!s_ap.inited) {
+        s_ap.inited = 1;
+        const char* e = getenv("PS3RECOMP_VK_ASYNC_PIPE");
+        s_ap.on = (e && *e && atoi(e) != 0) ? 1 : 0;
+        if (s_ap.on) {
+            const char* te = getenv("PS3RECOMP_VK_ASYNC_THREADS");
+            int nw = te ? atoi(te) : 2;
+            if (nw < 1) nw = 1;
+            if (nw > 4) nw = 4;
+            pthread_mutex_init(&s_ap.mu, NULL);
+            pthread_cond_init(&s_ap.cv_work, NULL);
+            pthread_cond_init(&s_ap.cv_done, NULL);
+            s_ap.n_workers = 0;
+            for (int i = 0; i < nw; i++) {
+                if (pthread_create(&s_ap.workers[s_ap.n_workers], NULL,
+                                   vk_async_pipe_worker, (void*)(intptr_t)i) == 0)
+                    s_ap.n_workers++;
+            }
+            if (s_ap.n_workers == 0) {
+                s_ap.on = 0;
+                pthread_mutex_destroy(&s_ap.mu);
+                pthread_cond_destroy(&s_ap.cv_work);
+                pthread_cond_destroy(&s_ap.cv_done);
+            } else {
+                VK_LOG("async pipeline compiler: %u worker thread(s)\n", (unsigned)s_ap.n_workers);
+            }
+        }
+    }
+    return s_ap.on;
+}
+
+static int vk_async_pipe_busy(void)
+{
+    if (!s_ap.on) return 0;
+    pthread_mutex_lock(&s_ap.mu);
+    const int busy = (s_ap.head != s_ap.tail || s_ap.inflight > 0);
+    pthread_mutex_unlock(&s_ap.mu);
+    return busy;
+}
+
+static int vk_async_pipe_enqueue(
+    const vk_eng_pipe* P, VkPipeline* slot, u8* st_slot,
+    VkRenderPass rp, VkPipelineLayout layout,
+    u32 topo_idx, int clamp, int blendable, int mrt_mode)
+{
+    pthread_mutex_lock(&s_ap.mu);
+    if (s_ap.shutdown || (s_ap.tail - s_ap.head) >= VK_ASYNC_PIPE_CAP) {
+        pthread_mutex_unlock(&s_ap.mu);
+        return 0;
+    }
+    s_ap.q[s_ap.tail & (VK_ASYNC_PIPE_CAP - 1u)] = (vk_async_pipe_job){
+        .P = P, .slot = slot, .st_slot = st_slot,
+        .rp = rp, .layout = layout,
+        .topo_idx = topo_idx, .clamp = clamp,
+        .blendable = blendable, .mrt_mode = mrt_mode };
+    s_ap.tail++;
+    pthread_cond_signal(&s_ap.cv_work);
+    pthread_mutex_unlock(&s_ap.mu);
+    return 1;
+}
+
+static void vk_async_pipe_drain(void)
+{
+    if (!s_ap.on) return;
+    pthread_mutex_lock(&s_ap.mu);
+    while (s_ap.head != s_ap.tail || s_ap.inflight > 0)
+        pthread_cond_wait(&s_ap.cv_done, &s_ap.mu);
+    pthread_mutex_unlock(&s_ap.mu);
+}
+
+static void vk_async_pipe_shutdown(void)
+{
+    if (!s_ap.on) return;
+    pthread_mutex_lock(&s_ap.mu);
+    s_ap.shutdown = 1;
+    pthread_cond_broadcast(&s_ap.cv_work);
+    pthread_mutex_unlock(&s_ap.mu);
+    for (u32 i = 0; i < s_ap.n_workers; i++)
+        pthread_join(s_ap.workers[i], NULL);
+    VK_LOG("async pipeline compiler: %llu compiled, %llu draw(s) skipped while compiling\n",
+           s_ap.completed, s_ap.skipped_draws);
+    pthread_mutex_destroy(&s_ap.mu);
+    pthread_cond_destroy(&s_ap.cv_work);
+    pthread_cond_destroy(&s_ap.cv_done);
+    memset(&s_ap, 0, sizeof s_ap);
+}
+#else
+static int vk_async_pipe_on(void) { return 0; }
+static int vk_async_pipe_busy(void) { return 0; }
+static void vk_async_pipe_drain(void) {}
+static void vk_async_pipe_shutdown(void) {}
+#endif
+
+static void vk_eng_pipeline_release(void* user, u32 pipeline)
+{
+    (void)user;
+    vk_async_pipe_drain();
+    if (s_eb_pending) vk_eng_flush();
+    vk_eb_wait_inflight();
+    if (!pipeline || pipeline > VK_ENG_MAX_PIPE || !s_epipe[pipeline - 1].used) return;
+    vk_eng_pipe* P = &s_epipe[pipeline - 1];
+    for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++)
+        if (P->variant[t]) pvkDestroyPipeline(s_vk.device, P->variant[t], NULL);
+    for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++)
+        if (P->variant_clamp[t]) pvkDestroyPipeline(s_vk.device, P->variant_clamp[t], NULL);
+    if (P->vs) pvkDestroyShaderModule(s_vk.device, P->vs, NULL);
+    if (P->fs) pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
+    memset(P, 0, sizeof *P);
+    if (s_e2.pipeline == pipeline) s_e2.pipeline = 0;
+}
+
+/* `clamp`: the per-draw depth clamp of the inFAMOUS engine (set_depth_clamp,
+ * NV4097_SET_ZMIN_MAX_CONTROL). depthClampEnable is static pipeline state, so
+ * a clamped draw gets its own variant, built the first time it is needed. */
+static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx, int clamp)
+{
+    clamp = clamp && s_vk.depth_clamp_ok;
+    VkPipeline* const slot = clamp ? &P->variant_clamp[topo_idx] : &P->variant[topo_idx];
+    u8* const st_slot = clamp ? &P->variant_clamp_state[topo_idx] : &P->variant_state[topo_idx];
+    VkPipeline ready = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(ready != VK_NULL_HANDLE, 1)) return ready;
+    const u8 st = __atomic_load_n(st_slot, __ATOMIC_ACQUIRE);
+    if (st == 1u) {
+#ifndef _WIN32
+        s_ap.skipped_draws++;
+#endif
+        return VK_NULL_HANDLE;
+    }
+    if (st == 3u) return VK_NULL_HANDLE;
+
+    VkRenderPass rp = vk_eng_render_pass_ex(P->rt_fmt, P->rt_count, 0u, vk_fbf_kind(P));
+    if (!rp || P->nslots > VK_GUEST_ATTRS) return VK_NULL_HANDLE;
+    const VkPipelineLayout layout = P->fbf_mask ? vk_fbf_pipe_layout(P->cube_mask != 0)
+                                                : vk_eng_pipe_layout(P->cube_mask != 0);
+    if (!layout) return VK_NULL_HANDLE;
+    const rsx_be_render_state* rs = &P->rs;
+    if (VK_RS_DEPTH_BOUNDS(rs) && !s_vk.depth_bounds_ok && !(s_e2.warned & 64u)) {
+        VK_LOG("engine: the device has no depthBounds; the depth bounds test is ignored\n");
+        s_e2.warned |= 64u;
+    }
+    static int mrt_mode = -1;
+    if (mrt_mode < 0) { const char* e = getenv("PS3RECOMP_VK_MRT_MASK"); mrt_mode = e ? atoi(e) : 1; }
+    const int blendable = vk_eng_rt_blendable(P->rt_fmt);
+    if (!blendable && (rs->blend_enable || rs->blend_mrt) && !(s_e2.warned & 256u)) {
+        VK_LOG("engine: blending unsupported for colour format %d on this device; drawing unblended\n",
+               (int)P->rt_fmt);
+        s_e2.warned |= 256u;
+    }
+    vk_pc_init();
+    vk_pipe_guard_init();
+    if (s_pg.dir[0] && vk_pipe_guard_skipped(P->vs_key, P->fs_key)) {
+        static u32 logged;
+        if (logged < 32) {
+            logged++;
+            VK_LOG("pipe guard: vs=%016llx fs=%016llx is on the skip list; its draws drop\n",
+                   P->vs_key, P->fs_key);
+        }
+        __atomic_store_n(st_slot, 3u, __ATOMIC_RELEASE);
+        return VK_NULL_HANDLE;
+    }
+#ifndef _WIN32
+    if (!P->sync_only && vk_async_pipe_on()) {
+        __atomic_store_n(st_slot, 1u, __ATOMIC_RELEASE);
+        if (vk_async_pipe_enqueue(P, slot, st_slot, rp, layout, topo_idx, clamp, blendable, mrt_mode)) {
+            s_ap.skipped_draws++;
+            return VK_NULL_HANDLE;
+        }
+        /* Queue full: leave empty so the next frame retries without stalling. */
+        __atomic_store_n(st_slot, 0u, __ATOMIC_RELEASE);
+        s_ap.skipped_draws++;
+        return VK_NULL_HANDLE;
+    }
+#endif
+    const double clamp_t0 = clamp ? vk_pc_now() : 0.0;
+    VkPipeline out = vk_eng_build_pipeline(P, rp, layout, topo_idx, clamp, blendable, mrt_mode, -1);
+    if (out != VK_NULL_HANDLE) {
+        __atomic_store_n(slot, out, __ATOMIC_RELEASE);
+        __atomic_store_n(st_slot, 2u, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(st_slot, 3u, __ATOMIC_RELEASE);
     }
     if (clamp) {
-        /* Each clamped variant is built once and kept in P->variant_clamp;
-         * this says how many there are and what building them cost, so a
-         * slow stretch after the clamp went in can be told from a steady
-         * per-frame cost (the count stops growing once the area's casters
-         * have all been seen). */
         static u32 n; static double ms;
         ms += (vk_pc_now() - clamp_t0) * 1e3; n++;
         if (n == 1u || n == 16u || n == 64u || !(n % 256u))
             VK_LOG("engine: %u depth-clamp pipeline variants built so far, %.0f ms in all\n", n, ms);
     }
-    if (pend) remove(s_pg.pending);
-    return *slot;
+    return out;
 }
 
 static void vk_eng_bind_pipeline(void* user, u32 pipeline) { (void)user; s_e2.pipeline = pipeline; }
@@ -6552,6 +6782,7 @@ static VkRenderPass s_rect_depth_rp;   /* vk_rect_depth_pass, further down */
 static void vk_vb_shutdown(void);     /* the vertex cache pool, further down */
 static void vk_eng2_shutdown(void* user)
 {
+    vk_async_pipe_shutdown();
     for (u32 i = 1; i <= VK_ENG_MAX_PIPE; i++) vk_eng_pipeline_release(user, i);
     vk_eng_drop_framebuffers();
     if (s_rect_depth_rp) { pvkDestroyRenderPass(s_vk.device, s_rect_depth_rp, NULL); s_rect_depth_rp = VK_NULL_HANDLE; }
@@ -8125,6 +8356,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
 #endif
     if (zclamp) s_pp_zclamp_draws++;
     VkPipeline pipe = vk_eng_variant(P, (u32)topology - 1u, zclamp);
+    if (!pipe) { s_eng_draw_fail = __LINE__; return; }
     /* Framebuffer fetch: the pass kind this pipeline was built against, the
      * framebuffer of that kind, and for a fetching pipeline the set that
      * names the framebuffer's colour views as input attachments (taken here:
@@ -8133,7 +8365,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     int fb_slot = -1;
     VkRenderPass rp = vk_eng_render_pass_ex(P->rt_fmt, n, 0u, rp_kind);
     VkFramebuffer fb = vk_eng_framebuffer_k(rp, rp_kind, s_eng_bound.rt, n, dview, dkey, fw, fh, &fb_slot);
-    if (!pipe || !rp || !fb) { s_eng_draw_fail = __LINE__; return; }
+    if (!rp || !fb) { s_eng_draw_fail = __LINE__; return; }
     VkDescriptorSet fset = VK_NULL_HANDLE;
     if (P->fbf_mask) {
         fset = vk_fbf_set(fb_slot, s_eng_bound.rt, n);
@@ -8614,6 +8846,7 @@ static u32 vk_eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fm
         s_e2.depth_color_pipeline = vk_eng_pipeline_create(user, vs, s_vk_depth_argb,
                                                           &state, &layout, 16, format, 1);
         if (!s_e2.depth_color_pipeline) s_e2.depth_color_pipeline = UINT32_MAX;
+        else vk_eng_pipeline_set_sync(s_e2.depth_color_pipeline);
     }
     if (s_e2.depth_color_pipeline == UINT32_MAX) return 0;
 
@@ -8739,6 +8972,7 @@ static int vk_eng_copy_rect(void* user, u32 dst, u32 dx, u32 dy, u32 dw, u32 dh,
         s_vk_copy_pipe[f] = vk_eng_pipeline_create(user, s_vk_copy_vs, s_vk_copy_ps,
                                                    &state, &layout, 32, f, 1);
         if (!s_vk_copy_pipe[f]) s_vk_copy_pipe[f] = UINT32_MAX;
+        else vk_eng_pipeline_set_sync(s_vk_copy_pipe[f]);
     }
     if (s_vk_copy_pipe[f] == UINT32_MAX) return 0;
     const float lw = (float)(d->lw ? d->lw : d->w), lh = (float)(d->lh ? d->lh : d->h);
@@ -8921,7 +9155,9 @@ static u32 vk_pp_pipeline(void* user, const char* ps)
 {
     const rsx_be_render_state state = { .color_mask = 0x01010101u };
     const rsx_vertex_layout_plan layout = { .mask = 1, .stride = 16, .count = 1 };
-    return vk_eng_pipeline_create(user, s_pp_vs, ps, &state, &layout, 16, RSX_BE_FMT_R8G8B8A8, 1);
+    const u32 h = vk_eng_pipeline_create(user, s_pp_vs, ps, &state, &layout, 16, RSX_BE_FMT_R8G8B8A8, 1);
+    vk_eng_pipeline_set_sync(h);
+    return h;
 }
 
 static char* vk_pp_smaa_text(const char* tail)
@@ -9301,7 +9537,9 @@ static u32 vk_ip_pipeline(void* user, const char* ps, rsx_be_format fmt, u32 rts
 {
     const rsx_be_render_state state = { .color_mask = 0x01010101u };
     const rsx_vertex_layout_plan layout = { .mask = 1, .stride = 16, .count = 1 };
-    return vk_eng_pipeline_create(user, s_pp_vs, ps, &state, &layout, 16, fmt, rts);
+    const u32 h = vk_eng_pipeline_create(user, s_pp_vs, ps, &state, &layout, 16, fmt, rts);
+    vk_eng_pipeline_set_sync(h);
+    return h;
 }
 
 /* What a pass overwrites of the engine's state: put back by vk_ip_end. */
@@ -9928,6 +10166,7 @@ void rsx_vulkan_backend_shutdown(void)
     }
     if (s_vk.windowed || s_vk.window) vk_window_drop(NULL);
     if (s_vk.device) {
+        vk_async_pipe_shutdown();
         vk_device_idle();
         vk_pc_shutdown();
         vk_guest_shutdown();
