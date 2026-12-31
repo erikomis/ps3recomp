@@ -86,7 +86,7 @@ static inline int gm_wide_on(void)
     }
     return v;
 }
-/* g 8-byte aligned; n >= 64 handled in 64-byte steps; returns bytes done. */
+/* g 8-byte aligned; n >= 16 handled in 64-byte and 16-byte SIMD steps; returns bytes done. */
 static inline size_t gm_wide_from(uint8_t* d, const uint8_t* g, size_t n)
 {
     size_t i = 0;
@@ -94,6 +94,21 @@ static inline size_t gm_wide_from(uint8_t* d, const uint8_t* g, size_t n)
         __asm__ __volatile__("ldp q0, q1, [%0]\n\tldp q2, q3, [%0, #32]\n\t"
                              "stp q0, q1, [%1]\n\tstp q2, q3, [%1, #32]"
                              :: "r"(g + i), "r"(d + i) : "v0", "v1", "v2", "v3", "memory");
+    for (; i + 16 <= n; i += 16)
+        __asm__ __volatile__("ldr q0, [%0]\n\tstr q0, [%1]"
+                             :: "r"(g + i), "r"(d + i) : "v0", "memory");
+    return i;
+}
+static inline size_t gm_wide_to(uint8_t* g, const uint8_t* s, size_t n)
+{
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64)
+        __asm__ __volatile__("ldp q0, q1, [%0]\n\tldp q2, q3, [%0, #32]\n\t"
+                             "stp q0, q1, [%1]\n\tstp q2, q3, [%1, #32]"
+                             :: "r"(s + i), "r"(g + i) : "v0", "v1", "v2", "v3", "memory");
+    for (; i + 16 <= n; i += 16)
+        __asm__ __volatile__("ldr q0, [%0]\n\tstr q0, [%1]"
+                             :: "r"(s + i), "r"(g + i) : "v0", "memory");
     return i;
 }
 #endif
@@ -105,7 +120,7 @@ static inline void gm_copy_from(void* dst, const uint8_t* g, size_t n)
     size_t i = 0;
     for (; i < n && (((uintptr_t)(g + i)) & 7u); i++) d[i] = gm_load8(g + i);
 #if defined(__aarch64__)
-    if (n - i >= 64 && gm_wide_on()) i += gm_wide_from(d + i, g + i, n - i);
+    if (n - i >= 16 && gm_wide_on()) i += gm_wide_from(d + i, g + i, n - i);
 #endif
     for (; i + 8 <= n; i += 8) { uint64_t v = gm_load64(g + i); memcpy(d + i, &v, 8); }
     for (; i < n; i++) d[i] = gm_load8(g + i);
@@ -118,14 +133,7 @@ static inline void gm_copy_to(uint8_t* g, const void* src, size_t n)
     size_t i = 0;
     for (; i < n && (((uintptr_t)(g + i)) & 7u); i++) gm_store8(g + i, s[i]);
 #if defined(__aarch64__)
-    if (n - i >= 64 && gm_wide_on()) {   /* loads from the host side, stores to the aligned guest side */
-        size_t j = 0;
-        for (; j + 64 <= n - i; j += 64)
-            __asm__ __volatile__("ldp q0, q1, [%0]\n\tldp q2, q3, [%0, #32]\n\t"
-                                 "stp q0, q1, [%1]\n\tstp q2, q3, [%1, #32]"
-                                 :: "r"(s + i + j), "r"(g + i + j) : "v0", "v1", "v2", "v3", "memory");
-        i += j;
-    }
+    if (n - i >= 16 && gm_wide_on()) i += gm_wide_to(g + i, s + i, n - i);
 #endif
     for (; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, s + i, 8); gm_store64(g + i, v); }
     for (; i < n; i++) gm_store8(g + i, s[i]);
@@ -186,6 +194,32 @@ static inline int gm_equal(const uint8_t* g, const void* snap, size_t n)
     const uint8_t* s = (const uint8_t*)snap;
     size_t i = 0;
     for (; i < n && (((uintptr_t)(g + i)) & 7u); i++) if (gm_load8(g + i) != s[i]) return 0;
+#if defined(__aarch64__)
+    if (n - i >= 16 && gm_wide_on()) {
+        for (; i + 64 <= n; i += 64) {
+            uint64_t diff;
+            __asm__ __volatile__(
+                "ldp q0, q1, [%1]\n\tldp q2, q3, [%2]\n\t"
+                "eor v0.16b, v0.16b, v2.16b\n\teor v1.16b, v1.16b, v3.16b\n\t"
+                "orr v0.16b, v0.16b, v1.16b\n\t"
+                "ldp q1, q2, [%1, #32]\n\tldp q3, q4, [%2, #32]\n\t"
+                "eor v1.16b, v1.16b, v3.16b\n\teor v2.16b, v2.16b, v4.16b\n\t"
+                "orr v1.16b, v1.16b, v2.16b\n\torr v0.16b, v0.16b, v1.16b\n\t"
+                "umaxp v0.4s, v0.4s, v0.4s\n\tfmov %0, d0"
+                : "=r"(diff) : "r"(g + i), "r"(s + i) : "v0", "v1", "v2", "v3", "v4");
+            if (diff) return 0;
+        }
+        for (; i + 16 <= n; i += 16) {
+            uint64_t diff;
+            __asm__ __volatile__(
+                "ldr q0, [%1]\n\tldr q1, [%2]\n\t"
+                "eor v0.16b, v0.16b, v1.16b\n\t"
+                "umaxp v0.4s, v0.4s, v0.4s\n\tfmov %0, d0"
+                : "=r"(diff) : "r"(g + i), "r"(s + i) : "v0", "v1");
+            if (diff) return 0;
+        }
+    }
+#endif
     for (; i + 8 <= n; i += 8) { uint64_t v = gm_load64(g + i), w; memcpy(&w, s + i, 8); if (v != w) return 0; }
     for (; i < n; i++) if (gm_load8(g + i) != s[i]) return 0;
     return 1;

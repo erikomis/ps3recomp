@@ -1789,6 +1789,14 @@ static inline u128 spu_rotqmbii(u128 a, int i7)  { int sh=(0-i7)&7; if(!sh) retu
 static inline u128 spu_rotqmbyi_ref(u128 a, int i7)  { int sh=(0-i7)&0x1F; u128 r=spu_zero(); if(sh>=16) return r; for(int i=0;i<16;i++){ int s=i-sh; if(s>=0) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
 #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
 static inline u128 spu_rotqmbyi(u128 a, int i7) {
+#ifdef SPU_QBYI_EXT
+    if (__builtin_constant_p(i7) && ((0 - i7) & 3) == 0) {
+        const int k = ((0 - i7) & 0x1F) >> 2;
+        if (k == 0) return a;
+        if (k >= 4) return spu_zero();
+        u128 r; vst1q_u32(r._u32, SPU__EXTW(vdupq_n_u32(0), vld1q_u32(a._u32), 4 - k)); return r;
+    }
+#endif
     return spu__perm(a, vsubq_u8(spu__iota(), vdupq_n_u8((uint8_t)((0 - i7) & 0x1F))));
 }
 #else

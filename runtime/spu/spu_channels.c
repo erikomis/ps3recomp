@@ -836,6 +836,36 @@ static __attribute__((noinline)) void spu_llar_pause(spu_context* ctx, uint32_t 
     }
 }
 
+static int s_spu_ch_diag_init_done = 0;
+static int s_atom_diag_any = 0;
+static int s_ch_diag_any = 0;
+static int s_ib_diag_any = 0;
+
+static __attribute__((cold, noinline)) void spu_ch_diag_init_slow(void)
+{
+    const int poll  = getenv("SPU_POLLTRACE") != 0;
+    const int atom  = getenv("SPU_ATOMTRACE") != 0;
+    const int cri   = getenv("YDKJ_CRI_CHAIN") != 0;
+    const int aea   = getenv("SPU_ATOM_EA") != 0;
+    const int astat = getenv("SPU_ATOMICSTAT") != 0;
+    const int llar  = getenv("SPU_LLARWATCH") != 0;
+    const int pwhy  = getenv("SPU_PUTLLC_WHY") != 0;
+    const int chh   = getenv("SPU_CHHIST") != 0;
+    const int who   = getenv("SPU_WHOPOLLS") != 0;
+    const int ibcov = getenv("SPU_IBCOV") != 0;
+    const int pol   = getenv("YDKJ_POLTRACE") != 0;
+    __atomic_store_n(&s_atom_diag_any, poll | atom | cri | aea | astat | llar | pwhy, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_ch_diag_any, chh | poll | who, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_ib_diag_any, cri | ibcov | poll | pol, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_spu_ch_diag_init_done, 1, __ATOMIC_RELEASE);
+}
+
+static inline void spu_ch_diag_ensure(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&s_spu_ch_diag_init_done, __ATOMIC_RELAXED), 0))
+        spu_ch_diag_init_slow();
+}
+
 static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
 {
     uint64_t llm = 0;
@@ -848,11 +878,15 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
         cmd != MFC_PUTLLUC_CMD && cmd != MFC_PUTQLLUC_CMD)
         return 0;
 
+    spu_ch_diag_ensure();
+    const int atom_diag = __atomic_load_n(&s_atom_diag_any, __ATOMIC_RELAXED);
+
     uint32_t ea  = ctx->mfc_eal & ~(uint32_t)(MFC_ATOMIC_LINE - 1);
     uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK;
     uint8_t* ls  = &ctx->ls[lsa];
     uint8_t* mem = vm_base + ea;
 
+    if (__builtin_expect(atom_diag, 0)) {
     { static _Atomic int s_t = -1; if (s_t < 0) s_t = getenv("SPU_POLLTRACE") ? 1 : 0;
       if (s_t) { static uint64_t s_n = 0; static uint32_t s_lastea = 0;
         if ((++s_n % 2000000) == 0 || ea != s_lastea) {
@@ -894,6 +928,7 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
             #undef TW
         }
       } }
+    } /* atom_diag */
 
     /* Guard atomic line ops against an uncommitted/garbage EA (e.g. a SPURS
      * policy computing a lock-line address from an incomplete instance context).
@@ -919,6 +954,7 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
      * Built into ONE buffer and written with a single fprintf: several SPU host
      * threads and the PPU all write stderr, so a dump split across many fprintf
      * calls comes out shredded and unreadable exactly when it matters. */
+    if (__builtin_expect(atom_diag, 0))
     { static _Atomic int s_ae = -1; static _Atomic uint32_t s_aea;
       if (s_ae < 0) { const char* e = getenv("SPU_ATOM_EA");
         s_aea = e ? (uint32_t)strtoul(e, 0, 16) & ~127u : 0; s_ae = s_aea ? 1 : 0;
@@ -971,6 +1007,7 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
          * polled and its first words. A job spinning on a line it reads but
          * nobody writes (Edge's output ring waiting for an RSX label) shows up
          * as one SPU with a huge rate and a constant line. */
+        if (__builtin_expect(atom_diag, 0))
         { static _Atomic int s_on = -1; if (s_on < 0) s_on = getenv("SPU_ATOMICSTAT") ? 1 : 0;
           if (s_on) {
               enum { ASTAT_MAX = 8 };
@@ -1151,6 +1188,7 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
          * overwritten the field, which is exactly the compare-two-moments
          * mistake that has cost this port ten retractions). So log it HERE, at
          * the GETLLAR, with the word that actually landed. */
+        if (__builtin_expect(atom_diag, 0))
         { static _Atomic int s_lw2 = -2; static _Atomic uint32_t s_lwea;
           if (s_lw2 == -2) { const char* e6 = getenv("SPU_LLARWATCH");
                              s_lw2 = e6 ? 1 : 0;
@@ -1231,6 +1269,7 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
              * successful PUTLLC, it does not report it lost. Already under the
              * lock-line lock, which is what spu_coh_notify_write expects. */
             RESV_DROP(ctx);
+            if (__builtin_expect(atom_diag, 0))
             { static _Atomic int s_w = -1;
               if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
               if (s_w) { static unsigned long long n;
@@ -1257,6 +1296,7 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
              * A PUTLLC retry loop that never succeeds is a livelock, and
              * "failed" alone cannot distinguish a lost reservation from a line
              * another agent is rewriting -- opposite causes, opposite fixes. */
+            if (__builtin_expect(atom_diag, 0))
             { static _Atomic int s_w = -1;
               if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
               if (s_w) {
@@ -1294,6 +1334,7 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
         /* SPU_ATOM_EA: the [atom-ea] line above prints every ATTEMPT, before
          * the compare. Say which of them committed, or a retried failure reads
          * as a lost update. */
+        if (__builtin_expect(atom_diag, 0))
         { static _Atomic int s_v = -1; static _Atomic uint32_t s_vl;
           if (s_v < 0) { const char* e = getenv("SPU_ATOM_EA");
                          s_vl = e ? (uint32_t)strtoul(e, 0, 16) & ~127u : 0; s_v = s_vl ? 1 : 0; }
@@ -1439,6 +1480,7 @@ void spu_wrch_tag_update(spu_context* ctx, uint32_t v)
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
 {
     spu_dma_lean_init();
+    spu_ch_diag_ensure();
     if (__builtin_expect(!s_spurt_ready, 0)) { spurt_init(); s_spurt_ready = 1; }
     /* PS3_SPURT bit 0: anything but a plain latch ends the fenced stretch. */
     const int fence_ok = (int)ctx->mfc_fence_ok;
@@ -1447,6 +1489,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
      * worker that never issues an MFC command is either not being handed its
      * work descriptor or is waiting on a channel we never satisfy; the channel
      * mix distinguishes those. */
+    if (__builtin_expect(__atomic_load_n(&s_ch_diag_any, __ATOMIC_RELAXED), 0))
     { static _Atomic int s_c = -1; int on_ = s_c;   /* one load: the two were back to back */
       if (on_ < 0) { const char* e = getenv("SPU_CHHIST"); s_c = on_ = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
       if (on_) { static unsigned long long w[128]; static unsigned long long n;
@@ -1798,6 +1841,9 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
  * ===========================================================================*/
 u128 spu_rdch(spu_context* ctx, uint32_t channel)
 {
+    spu_ch_diag_ensure();
+    const int ch_diag = __atomic_load_n(&s_ch_diag_any, __ATOMIC_RELAXED);
+    if (__builtin_expect(ch_diag, 0))
     { static _Atomic int s_c = -1; int on_ = s_c;   /* one load: the two were back to back */
       if (on_ < 0) { const char* e = getenv("SPU_CHHIST"); s_c = on_ = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
       if (on_) { static unsigned long long r[128]; static unsigned long long n;
@@ -1817,6 +1863,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
 
     uint32_t v = 0;
 
+    if (__builtin_expect(ch_diag, 0))
     { static _Atomic int s_t = -1; int on_ = s_t;   /* one load: the two were back to back */
       if (on_ < 0) s_t = on_ = getenv("SPU_POLLTRACE") ? 1 : 0;
       if (on_) { static uint64_t s_c[10] = {0}; static uint64_t s_tot = 0;
@@ -1897,6 +1944,8 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
 {
     ctx->mfc_fence_ok = 0;   /* PS3_SPURT bit 0 */
+    spu_ch_diag_ensure();
+    if (__builtin_expect(__atomic_load_n(&s_ch_diag_any, __ATOMIC_RELAXED), 0)) {
     /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
      * with the pc each SPU is sitting at.
      *
@@ -2032,6 +2081,7 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
                   (unsigned long long)s_cnt[0],(unsigned long long)s_cnt[1],(unsigned long long)s_cnt[2],
                   (unsigned long long)s_cnt[3],(unsigned long long)s_cnt[4],(unsigned long long)s_cnt[5],
                   (unsigned long long)s_cnt[6],(unsigned long long)s_cnt[7], channel); } }
+    } /* ch_diag */
     switch (channel) {
     case SPU_RdInMbox:
         /* Synchronous persistent-worker park: after its handshake the SPU polls
@@ -2750,6 +2800,26 @@ static int ovl_candidates(uint32_t ea, const uint8_t* ls, uint32_t lsa, uint32_t
     return k;
 }
 
+static inline uint64_t spu_ls_page_mask(uint32_t lsa, uint32_t size)
+{
+    if (!size) return 0ull;
+    const uint32_t p0 = lsa >> 12;
+    if (p0 >= 64u) return 0ull;
+    const uint32_t end = lsa + size - 1u;
+    const uint32_t p1 = (end >= SPU_LS_SIZE) ? 63u : (end >> 12);
+    const uint32_t cnt = p1 - p0 + 1u;
+    return (cnt >= 64u ? ~0ull : ((1ull << cnt) - 1ull)) << p0;
+}
+
+static void spu_resident_ls_mask_rebuild(spu_context* ctx)
+{
+    uint64_t m = 0;
+    for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot)
+        if (ctx->resident_code[slot].image_id)
+            m |= spu_ls_page_mask(ctx->resident_code[slot].lsa, ctx->resident_code[slot].size);
+    ctx->resident_ls_mask = m;
+}
+
 void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
 {
     uint32_t lsa = (uint32_t)(ls - ctx->ls);
@@ -2771,31 +2841,36 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
                       ctx->image_id, (unsigned)(ctx->pc & SPU_LS_MASK), ea, lsa, size); } } }
     spu_ovl_dump(ctx, ea, lsa, ls, size);
     }
-    for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot) {
-        if (!ctx->resident_code[slot].image_id) continue;
-        uint32_t base = ctx->resident_code[slot].lsa;
-        uint32_t end = base + ctx->resident_code[slot].size;
-        if (lsa < end && lsa + size > base &&
-            (lsa < base || ea != ctx->resident_code[slot].source_ea + (lsa - base))) {
-            /* A module image interleaves code with buffers it fills at run time
-             * (zeros in the image: the WWS policy module's 0xD00..0xDFF). A GET
-             * into such a buffer is the module working, not new code: keep the
-             * lift unless the overwritten part held something in the image. */
-            const uint32_t lo = lsa > base ? lsa : base;
-            const uint32_t hi = (lsa + size) < end ? (lsa + size) : end;
-            const uint8_t* orig = vm_base + ctx->resident_code[slot].source_ea + (lo - base);
-            uint32_t k = 0;
-            while (k < hi - lo && !orig[k]) k++;
-            if (k == hi - lo) continue;
-            /* Rewriting the span with its own bytes (a context restore, a
-             * reload of the same image) leaves the lift valid. */
-            if (!memcmp(ls + (lo - lsa), orig, hi - lo)) continue;
-            { static int _n = 0; if (PS3_LOG_FIRST(_n, 12))
-                fprintf(stderr, "[spu-ovl] img=%d code span image %d evicted by GET ea=0x%08X -> LS 0x%05X size=%u\n",
-                        ctx->image_id, ctx->resident_code[slot].image_id, ea, lsa, size); }
-            ctx->resident_code[slot].image_id = 0;
-            ctx->ib_gen++;
+    if (ctx->resident_ls_mask && (ctx->resident_ls_mask & spu_ls_page_mask(lsa, size))) {
+        int evicted = 0;
+        for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot) {
+            if (!ctx->resident_code[slot].image_id) continue;
+            uint32_t base = ctx->resident_code[slot].lsa;
+            uint32_t end = base + ctx->resident_code[slot].size;
+            if (lsa < end && lsa + size > base &&
+                (lsa < base || ea != ctx->resident_code[slot].source_ea + (lsa - base))) {
+                /* A module image interleaves code with buffers it fills at run time
+                 * (zeros in the image: the WWS policy module's 0xD00..0xDFF). A GET
+                 * into such a buffer is the module working, not new code: keep the
+                 * lift unless the overwritten part held something in the image. */
+                const uint32_t lo = lsa > base ? lsa : base;
+                const uint32_t hi = (lsa + size) < end ? (lsa + size) : end;
+                const uint8_t* orig = vm_base + ctx->resident_code[slot].source_ea + (lo - base);
+                uint32_t k = 0;
+                while (k < hi - lo && !orig[k]) k++;
+                if (k == hi - lo) continue;
+                /* Rewriting the span with its own bytes (a context restore, a
+                 * reload of the same image) leaves the lift valid. */
+                if (!memcmp(ls + (lo - lsa), orig, hi - lo)) continue;
+                { static int _n = 0; if (PS3_LOG_FIRST(_n, 12))
+                    fprintf(stderr, "[spu-ovl] img=%d code span image %d evicted by GET ea=0x%08X -> LS 0x%05X size=%u\n",
+                            ctx->image_id, ctx->resident_code[slot].image_id, ea, lsa, size); }
+                ctx->resident_code[slot].image_id = 0;
+                ctx->ib_gen++;
+                evicted = 1;
+            }
         }
+        if (evicted) spu_resident_ls_mask_rebuild(ctx);
     }
     if (ovl_cannot_match(ea, ls, lsa, size)) return;
     uint8_t cand[SPU_OVL_SRC_MAX];
@@ -2848,6 +2923,7 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
                     ctx->resident_code[slot].image_id = o->image_id;
                     ctx->resident_code[slot].reloc = (uint32_t)o->reloc;
                     ctx->ib_gen++;
+                    spu_resident_ls_mask_rebuild(ctx);
                     { static int _n = 0; if (PS3_LOG_FIRST(_n, 4))
                         fprintf(stderr, "[spu-ovl] img=%d code span src=0x%08X -> LS 0x%05X+0x%X resident as image %d (slot %u)\n",
                                 ctx->image_id, ea, lsa, o->span, o->image_id, slot); }
@@ -3375,6 +3451,8 @@ static __attribute__((noinline)) void spu_indirect_branch_slow(spu_context* ctx)
      * the taskset from garbage -> waiting!=0 -> wrong resume path -> savedContextLr=0.
      * Inject r4 = taskset EA (0x0F000000) at the policy entry dispatch (this is the
      * exact point before the entry reads r4, after the kernel's arg setup). */
+    spu_ch_diag_ensure();
+    if (__builtin_expect(__atomic_load_n(&s_ib_diag_any, __ATOMIC_RELAXED), 0)) {
     if (ctx->image_id == SPU_RESOLVER_ONLY_IMAGE_ID && !getenv("YDKJ_NO_CRI_R4")) {
         static _Atomic int s_r4 = -1; if (s_r4 < 0) s_r4 = getenv("YDKJ_CRI_CHAIN") ? 1 : 0;
         if (s_r4) {
@@ -3430,6 +3508,7 @@ static __attribute__((noinline)) void spu_indirect_branch_slow(spu_context* ctx)
             fflush(stderr);
         } }
     }
+    } /* ib_diag */
     /* Resolve both fresh launches and mid-function resumes from TaskInfo.
      * A scheduler call temporarily leaves the task region, but its return PC
      * is usually not an ELF entry. Prefer the policy's selected ELF so tasks

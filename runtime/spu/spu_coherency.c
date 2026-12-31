@@ -283,7 +283,7 @@ void spu_lockline_unlock(void) { spu_lockline_unlock_mask(~0ull); }
 
 /* Not static: the lifted PPU code's inline stores (ppu_lifter.py) test it
  * directly, so an ordinary store costs a load and a branch, not two calls. */
-unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
+_Alignas(16) unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
 
 /* Zero until the first GETLLAR anywhere. Keeps the PPU fast path off the
  * bitmap entirely for a title that runs no SPU code, and keeps every existing

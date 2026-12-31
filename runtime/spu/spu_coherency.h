@@ -129,6 +129,45 @@ uint32_t spu_coh_ppu_held_line(void);
  * lookup guarded by a global that is zero until the first GETLLAR. */
 int spu_coh_is_reserved(uint32_t addr);
 
+/* Fast inline span check for SPU DMA PUTs: scans 64 lines (8 KB) per 64-bit
+ * load instead of calling spu_coh_is_reserved() + acquire fence per 128-byte
+ * line. Returns 1 if any 128-byte line in [ea, ea+size) is marked reserved. */
+extern int s_coh_armed;
+extern unsigned char s_coh_bitmap[];
+static inline int spu_coh_span_reserved(uint32_t ea, uint32_t size)
+{
+    if (!size) return 0;
+    if (__builtin_expect(!__atomic_load_n(&s_coh_armed, __ATOMIC_ACQUIRE), 0)) return 0;
+    const uint32_t l0 = ea >> 7;
+    const uint32_t l1 = (ea + size - 1u) >> 7;
+    uint32_t b0 = l0 >> 3;
+    const uint32_t b1 = l1 >> 3;
+    if (b0 == b1) {
+        const unsigned char mask = (unsigned char)(((2u << (l1 - l0)) - 1u) << (l0 & 7u));
+        return (__atomic_load_n(&s_coh_bitmap[b0], __ATOMIC_RELAXED) & mask) != 0;
+    }
+    if (l0 & 7u) {
+        const unsigned char mask = (unsigned char)(0xFFu << (l0 & 7u));
+        if (__atomic_load_n(&s_coh_bitmap[b0], __ATOMIC_RELAXED) & mask) return 1;
+        b0++;
+    }
+    while (b0 < b1 && (b0 & 7u)) {
+        if (__atomic_load_n(&s_coh_bitmap[b0], __ATOMIC_RELAXED)) return 1;
+        b0++;
+    }
+    while (b0 + 8u <= b1) {
+        const uint64_t* p = (const uint64_t*)__builtin_assume_aligned(&s_coh_bitmap[b0], 8);
+        if (__atomic_load_n(p, __ATOMIC_RELAXED)) return 1;
+        b0 += 8u;
+    }
+    while (b0 < b1) {
+        if (__atomic_load_n(&s_coh_bitmap[b0], __ATOMIC_RELAXED)) return 1;
+        b0++;
+    }
+    const unsigned char tmask = (unsigned char)((2u << (l1 & 7u)) - 1u);
+    return (__atomic_load_n(&s_coh_bitmap[b1], __ATOMIC_RELAXED) & tmask) != 0;
+}
+
 /* A store by the PPU landed on `ea`'s line. Raise SPU_EVENT_LR on every SPU
  * whose live reservation covers it, drop that reservation, and wake the host
  * thread in case it is parked in `rdch SPU_RdEventStat`.

@@ -468,6 +468,10 @@ typedef struct spu_context {
      * resident code slot owned the pc, that slot, whose word is re-checked on
      * each hit exactly as the resolver checks it. fn == NULL is empty. */
     uint32_t ib_gen;
+    /* 1 bit per 4 KB LS page covered by any live resident_code[] slot (64 x 4 KB
+     * = 256 KB): spu_overlay_note_get skips its slot eviction loop in one bitwise
+     * AND for data DMAs that do not touch resident code. */
+    uint64_t resident_ls_mask;
     /* Index + 1 of the MFC slot this context last held (spu_channels.c
      * mfc_for); 0 = none. Checked against the slot's owner on every use. */
     uint32_t mfc_hint;

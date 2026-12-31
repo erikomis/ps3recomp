@@ -26,7 +26,8 @@ static void check(const char* op, int sh, u128 a, u128 got, u128 ref)
 }
 /* One literal count per expansion, so __builtin_constant_p sees it. */
 #define ONE(n) check("shlqbyi", (n), a, spu_shlqbyi(a, (n)), spu_shlqbyi_ref(a, (n))); \
-               check("rotqbyi", (n), a, spu_rotqbyi(a, (n)), spu_rotqbyi_ref(a, (n)));
+               check("rotqbyi", (n), a, spu_rotqbyi(a, (n)), spu_rotqbyi_ref(a, (n))); \
+               check("rotqmbyi", (n), a, spu_rotqmbyi(a, (n)), spu_rotqmbyi_ref(a, (n)));
 #define R8(b)  ONE((b)+0) ONE((b)+1) ONE((b)+2) ONE((b)+3) ONE((b)+4) ONE((b)+5) ONE((b)+6) ONE((b)+7)
 #define R64(b) R8((b)+0) R8((b)+8) R8((b)+16) R8((b)+24) R8((b)+32) R8((b)+40) R8((b)+48) R8((b)+56)
 
@@ -41,6 +42,7 @@ int main(void)
         volatile int v = it & 127;             /* and a count the compiler cannot see */
         check("shlqbyi(var)", v, a, spu_shlqbyi(a, v), spu_shlqbyi_ref(a, v));
         check("rotqbyi(var)", v, a, spu_rotqbyi(a, v), spu_rotqbyi_ref(a, v));
+        check("rotqmbyi(var)", v, a, spu_rotqmbyi(a, v), spu_rotqmbyi_ref(a, v));
     }
 #ifdef SPU_QBYI_EXT
     const char* how = "EXT for word-aligned literal counts";

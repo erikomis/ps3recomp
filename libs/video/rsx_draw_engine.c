@@ -35,6 +35,9 @@
 #include <stdlib.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 #endif
 #include <string.h>
 #include "../../include/ps3emu/ps3_toggles.h"   /* PS3_TOGGLE_FILE: live knobs */
@@ -3649,6 +3652,25 @@ static int eng_vc_on(void)
 
 static u64 eng_hash_span(const u8* src, u64 n, u64 seed)
 {
+#if defined(__ARM_FEATURE_CRC32)
+    /* Hardware ARMv8 CRC32C (two independent 64-bit lanes -> 64-bit digest):
+     * 4-way interleaved crc32cx saturates L1/L2 bandwidth with zero multiplies. */
+    u32 c0 = (u32)seed, c1 = (u32)(seed >> 32);
+    u32 c2 = c0 ^ 0x9E3779B9u, c3 = c1 ^ 0x85EBCA6Bu;
+    u64 i = 0;
+    for (; i + 32 <= n; i += 32) {
+        u64 w0, w1, w2, w3;
+        memcpy(&w0, src + i,      8); memcpy(&w1, src + i + 8,  8);
+        memcpy(&w2, src + i + 16, 8); memcpy(&w3, src + i + 24, 8);
+        c0 = __crc32cd(c0, w0); c1 = __crc32cd(c1, w1);
+        c2 = __crc32cd(c2, w2); c3 = __crc32cd(c3, w3);
+    }
+    for (; i + 8 <= n; i += 8) { u64 w; memcpy(&w, src + i, 8); c0 = __crc32cd(c0, w); c1 = __crc32cd(c1, w ^ n); }
+    for (; i < n; i++) { c0 = __crc32cb(c0, src[i]); c2 = __crc32cb(c2, (u8)(src[i] ^ i)); }
+    const u64 lo = (u64)__crc32cw(c0, c2) ^ (n * 0x9E3779B97F4A7C15ull);
+    const u64 hi = (u64)__crc32cw(c1, c3);
+    return lo ^ (hi << 32) ^ (hi >> 17);
+#else
     u64 h[8];
     for (int k = 0; k < 8; k++) h[k] = seed ^ (0x9E3779B97F4A7C15ull * (u64)(k + 1));
     u64 i = 0;
@@ -3660,6 +3682,7 @@ static u64 eng_hash_span(const u8* src, u64 n, u64 seed)
     for (int k = 0; k < 8; k++) r ^= h[k] * (u64)(2 * k + 1);
     for (; i < n; i++) { r ^= src[i]; r *= 1099511628211ull; }
     return r;
+#endif
 }
 
 /* PS3RECOMP_ENG_VC_SPARSE: 64 bytes of every 512 and the last 64; a span of
@@ -3667,6 +3690,24 @@ static u64 eng_hash_span(const u8* src, u64 n, u64 seed)
 static u64 eng_sparse_span(const u8* src, u64 n, u64 seed)
 {
     if (n <= 192u) return eng_hash_span(src, n, seed);
+#if defined(__ARM_FEATURE_CRC32)
+    u32 c0 = (u32)seed, c1 = (u32)(seed >> 32);
+    u32 c2 = c0 ^ 0xC2B2AE3Du, c3 = c1 ^ 0x165667B1u;
+    u64 w[8];
+    for (u64 i = 0; i + 64 <= n; i += 512) {
+        memcpy(w, src + i, sizeof w);
+        c0 = __crc32cd(__crc32cd(c0, w[0]), w[4]);
+        c1 = __crc32cd(__crc32cd(c1, w[1]), w[5]);
+        c2 = __crc32cd(__crc32cd(c2, w[2]), w[6]);
+        c3 = __crc32cd(__crc32cd(c3, w[3]), w[7]);
+    }
+    memcpy(w, src + n - 64, sizeof w);
+    c0 = __crc32cd(__crc32cd(c0, w[0]), w[4]);
+    c1 = __crc32cd(__crc32cd(c1, w[1]), w[5]);
+    c2 = __crc32cd(__crc32cd(c2, w[2]), w[6]);
+    c3 = __crc32cd(__crc32cd(c3, w[3]), w[7]);
+    return ((u64)__crc32cw(c1, c3) << 32) ^ (u64)__crc32cw(c0, c2) ^ (n * 0x9E3779B97F4A7C15ull);
+#else
     u64 a = seed ^ 0x9E3779B97F4A7C15ull, b = seed ^ 0xC2B2AE3D27D4EB4Full,
         c = seed ^ 0x165667B19E3779F9ull, d = seed ^ 0x27D4EB2F165667C5ull;
     u64 w[8];
@@ -3683,6 +3724,7 @@ static u64 eng_sparse_span(const u8* src, u64 n, u64 seed)
     a = (a ^ w[4]) * 1099511628211ull; b = (b ^ w[5]) * 1099511628211ull;
     c = (c ^ w[6]) * 1099511628211ull; d = (d ^ w[7]) * 1099511628211ull;
     return n ^ a ^ (b * 3u) ^ (c * 5u) ^ (d * 7u);
+#endif
 }
 /* The frame an entry gets its full hash whatever the sample says. */
 static inline int eng_sparse_full_frame(u32 slot) { return ((g.frames + slot) & 7u) == 0; }

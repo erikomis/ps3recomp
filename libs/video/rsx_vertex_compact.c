@@ -467,6 +467,17 @@ int rsx_vertex_fetch_all(
             })
         } else if (type == RSX_VTX_TYPE_CMP32) {
             RSX_FETCH_LOOP({
+#if defined(__aarch64__)
+                const u32 word = rsx_be32(src);
+                const int32x4_t sv = {
+                    (s32)(word << 21) >> 21,
+                    (s32)(word << 10) >> 21,
+                    (s32)word >> 22,
+                    1
+                };
+                const float32x4_t inv = { 1023.0f, 1023.0f, 511.0f, 1.0f };
+                vst1q_f32(v, vdivq_f32(vcvtq_f32_s32(sv), inv));
+#else
                 const u32 word = rsx_be32(src);
                 s32 x = (s32)(word & 0x7FF);
                 s32 y = (s32)((word >> 11) & 0x7FF);
@@ -478,19 +489,45 @@ int rsx_vertex_fetch_all(
                 v[1] = (float)y / 1023.0f;
                 v[2] = (float)z / 511.0f;
                 v[3] = 1.0f;
+#endif
             })
         } else if (type == RSX_VTX_TYPE_HALF && size == 2) {
             RSX_FETCH_LOOP({
+#if defined(__aarch64__)
+                u32 raw; memcpy(&raw, src, 4);
+                const uint16x4_t hv = vreinterpret_u16_u8(vrev16_u8(vreinterpret_u8_u32(vdup_n_u32(raw))));
+                const uint32x4_t h32 = vmovl_u16(hv);
+                const uint32x4_t sgn = vshlq_n_u32(vshrq_n_u32(h32, 15), 31);
+                const uint32x4_t exp = vandq_u32(vshrq_n_u32(h32, 10), vdupq_n_u32(0x1Fu));
+                const uint32x4_t man = vshlq_n_u32(vandq_u32(h32, vdupq_n_u32(0x3FFu)), 13);
+                const uint32x4_t en = vorrq_u32(vshlq_n_u32(vaddq_u32(exp, vdupq_n_u32(112u)), 23), man);
+                const uint32x4_t ei = vorrq_u32(vdupq_n_u32(0x7F800000u), man);
+                const uint32x4_t f = vorrq_u32(sgn, vbicq_u32(vbslq_u32(vceqq_u32(exp, vdupq_n_u32(31u)), ei, en), vceqzq_u32(exp)));
+                const uint32x2_t z1 = { 0u, 0x3F800000u };
+                vst1q_u32((u32*)v, vcombine_u32(vget_low_u32(f), z1));
+#else
                 v[0] = rsx_compact_be_f16(src);
                 v[1] = rsx_compact_be_f16(src + 2);
                 v[2] = 0.0f; v[3] = 1.0f;
+#endif
             })
         } else if (type == RSX_VTX_TYPE_HALF && size == 4) {
             RSX_FETCH_LOOP({
+#if defined(__aarch64__)
+                const uint16x4_t hv = vreinterpret_u16_u8(vrev16_u8(vld1_u8(src)));
+                const uint32x4_t h32 = vmovl_u16(hv);
+                const uint32x4_t sgn = vshlq_n_u32(vshrq_n_u32(h32, 15), 31);
+                const uint32x4_t exp = vandq_u32(vshrq_n_u32(h32, 10), vdupq_n_u32(0x1Fu));
+                const uint32x4_t man = vshlq_n_u32(vandq_u32(h32, vdupq_n_u32(0x3FFu)), 13);
+                const uint32x4_t en = vorrq_u32(vshlq_n_u32(vaddq_u32(exp, vdupq_n_u32(112u)), 23), man);
+                const uint32x4_t ei = vorrq_u32(vdupq_n_u32(0x7F800000u), man);
+                vst1q_u32((u32*)v, vorrq_u32(sgn, vbicq_u32(vbslq_u32(vceqq_u32(exp, vdupq_n_u32(31u)), ei, en), vceqzq_u32(exp))));
+#else
                 v[0] = rsx_compact_be_f16(src);
                 v[1] = rsx_compact_be_f16(src + 2);
                 v[2] = rsx_compact_be_f16(src + 4);
                 v[3] = rsx_compact_be_f16(src + 6);
+#endif
             })
         } else if (type == RSX_VTX_TYPE_HALF && size <= 4) {
             RSX_FETCH_LOOP({

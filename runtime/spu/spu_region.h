@@ -90,13 +90,22 @@ SPR_I void spr_csr(uint32_t v) { __asm__ volatile("" ::: "memory"); _mm_setcsr(v
 
 /* ---- local store ---- */
 SPR_I V spr_bsw(V a) {
+#if defined(__aarch64__)
+    return vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(a)));
+#else
     return _mm_shuffle_epi8(a, _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
+#endif
 }
 SPR_I V spr_ld(const uint8_t* ls, uint32_t a) {
     return spr_bsw(_mm_loadu_si128((const __m128i*)(ls + (a & 0x3FFF0u))));
 }
 SPR_I void spr_st(uint8_t* ls, uint32_t a, V v) {
     _mm_storeu_si128((__m128i*)(ls + (a & 0x3FFF0u)), spr_bsw(v));
+}
+/* scalar word store: fused lq(q) + cwd/cwx(a) + shufb + st(q) */
+SPR_I void spr_stw(uint8_t* ls, uint32_t q, uint32_t a, uint32_t val) {
+    const uint32_t w = __builtin_bswap32(val);
+    memcpy(ls + (q & 0x3FFF0u) + (a & 12u), &w, 4);
 }
 /* word 0 of "lqd q, then rotqby by sh": the big-endian word at q + (sh & 15); past 12 its end comes from the quadword's
  * start */
@@ -123,18 +132,33 @@ SPR_I uint32_t spr_ldk(const uint8_t* ls, uint32_t q, uint32_t k) {
 static const _Alignas(16) char spr_rot_tab[16][16] = {
     SPR_ROW(0), SPR_ROW(1), SPR_ROW(2), SPR_ROW(3), SPR_ROW(4), SPR_ROW(5), SPR_ROW(6), SPR_ROW(7),
     SPR_ROW(8), SPR_ROW(9), SPR_ROW(10), SPR_ROW(11), SPR_ROW(12), SPR_ROW(13), SPR_ROW(14), SPR_ROW(15) };
-SPR_I V spr_rotqby_n(V a, uint32_t n) { return _mm_shuffle_epi8(a, _mm_load_si128((const __m128i*)spr_rot_tab[n & 15u])); }
+SPR_I V spr_rotqby_n(V a, uint32_t n) {
+#if defined(__aarch64__)
+    /* spr_rot_tab entries are all in 0..15, so TBL needs no & 0x8F mask */
+    return vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(a), vld1q_u8((const uint8_t*)spr_rot_tab[n & 15u])));
+#else
+    return _mm_shuffle_epi8(a, _mm_load_si128((const __m128i*)spr_rot_tab[n & 15u]));
+#endif
+}
 SPR_I V spr_rotqby(V a, V b) { return spr_rotqby_n(a, spr_w0(b)); }
 
 /* ---- insert a byte/half/word/doubleword: shufb with a mask made by cbd/chd/cwd/cdd for address `a` ---- */
 static const _Alignas(16) uint32_t spr_wmask[4][4] = {
     { 0xFFFFFFFFu, 0, 0, 0 }, { 0, 0xFFFFFFFFu, 0, 0 }, { 0, 0, 0xFFFFFFFFu, 0 }, { 0, 0, 0, 0xFFFFFFFFu } };
 SPR_I V spr_insw(V val, V old, uint32_t a) {
+#if defined(__aarch64__)
+    return vbslq_u32(vld1q_u32(spr_wmask[(a >> 2) & 3u]), vdupq_laneq_u32(val, 0), old);
+#else
     return _mm_blendv_epi8(old, _mm_shuffle_epi32(val, 0), _mm_load_si128((const __m128i*)spr_wmask[(a >> 2) & 3u]));
+#endif
 }
 SPR_I V spr_insd(V val, V old, uint32_t a) {
     const V k = (a & 8u) ? _mm_setr_epi32(0, 0, -1, -1) : _mm_setr_epi32(-1, -1, 0, 0);
+#if defined(__aarch64__)
+    return vbslq_u32(k, _mm_shuffle_epi32(val, 0x44), old);
+#else
     return _mm_blendv_epi8(old, _mm_shuffle_epi32(val, 0x44), k);
+#endif
 }
 
 /* ---- single precision ---- */
@@ -143,7 +167,7 @@ SPR_I V spr_insd(V val, V old, uint32_t a) {
 SPR_I V spr_mag(V r) { return _mm_add_epi32(r, r); }
 SPR_I V spr_max(V a, V b) { return _mm_max_epu32(a, b); }
 SPR_I int spr_bad(V m) {
-#if defined(SPU_HELPERS_V2) && defined(__aarch64__)
+#if defined(__aarch64__)
     /* the same lane mask from one CMHS, one AND and one ADDV: two instructions and a constant vector fewer */
     return (int)vaddvq_u32(vandq_u32(vcgeq_u32(m, vdupq_n_u32(SPR_LIM)), (uint32x4_t){ 1, 2, 4, 8 }));
 #else
@@ -153,14 +177,49 @@ SPR_I int spr_bad(V m) {
 }
 /* the same for a compare's operands: FLT_MAX itself compares as it should, what is beyond it (biased exponent 255) does not */
 SPR_I int spr_badc(V m) {
-#if defined(SPU_HELPERS_V2) && defined(__aarch64__)
+#if defined(__aarch64__)
     return (int)vaddvq_u32(vandq_u32(vcgeq_u32(m, vdupq_n_u32(0xFF000000u)), (uint32x4_t){ 1, 2, 4, 8 }));
 #else
     const V k = _mm_set1_epi32((int)0xFF000000u);
     return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_max_epu32(m, k), m)));
 #endif
 }
-SPR_I V spr_canon(V r) { return _mm_andnot_si128(_mm_cmpeq_epi32(_mm_add_epi32(r, r), _mm_setzero_si128()), r); }
+/* boolean any-lane / lane-0 checks: zero vector constants on AArch64 (1 UMAXV + CMP or 1 FMOV + CMP) */
+SPR_I int spr_any_bad(V m) {
+#if defined(__aarch64__)
+    return vmaxvq_u32(m) >= SPR_LIM;
+#else
+    return spr_bad(m) != 0;
+#endif
+}
+SPR_I int spr_any_badc(V m) {
+#if defined(__aarch64__)
+    return vmaxvq_u32(m) >= 0xFF000000u;
+#else
+    return spr_badc(m) != 0;
+#endif
+}
+SPR_I int spr_bad1(V m) {
+#if defined(__aarch64__)
+    return vgetq_lane_u32(m, 0) >= SPR_LIM;
+#else
+    return (spr_bad(m) & 1) != 0;
+#endif
+}
+SPR_I int spr_badc1(V m) {
+#if defined(__aarch64__)
+    return vgetq_lane_u32(m, 0) >= 0xFF000000u;
+#else
+    return (spr_badc(m) & 1) != 0;
+#endif
+}
+SPR_I V spr_canon(V r) {
+#if defined(__aarch64__)
+    return vbicq_u32(r, vceqzq_u32(vaddq_u32(r, r)));
+#else
+    return _mm_andnot_si128(_mm_cmpeq_epi32(_mm_add_epi32(r, r), _mm_setzero_si128()), r);
+#endif
+}
 /* A value the C compiler knows nothing about. It takes floating point for IEEE's, denormals included: x * 1.0 and
  * x - 0.0 as x, x + (y & 496) as x where it sees that the mask leaves nothing, a compare and a select as minps/maxps --
  * and all of them differ here for a denormal pattern, which the SPU's arithmetic reads as zero and its selects and
@@ -212,9 +271,9 @@ SPR_XC(fcmgt, spu__sf_mag(x) >  spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
 SPR_XC(fcmeq, spu__sf_mag(x) == spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
 
 /* in a stretch that is computed again: each operation checked by itself, the exact form only where it is needed */
-#define SPR_R2(n) SPR_I V spr_r_##n(V a, V b) { const V r = spr_##n(a, b); return SPR_UNLIKELY(spr_bad(spr_mag(r))) ? spr_k(spr_x_##n(a, b)) : r; }
-#define SPR_R3(n) SPR_I V spr_r_##n(V a, V b, V c) { const V r = spr_##n(a, b, c); return SPR_UNLIKELY(spr_bad(spr_mag(r))) ? spr_k(spr_x_##n(a, b, c)) : r; }
-#define SPR_RC(n) SPR_I V spr_r_##n(V a, V b) { return SPR_UNLIKELY(spr_badc(spr_max(spr_mag(a), spr_mag(b)))) ? spr_k(spr_x_##n(a, b)) : spr_##n(a, b); }
+#define SPR_R2(n) SPR_I V spr_r_##n(V a, V b) { const V r = spr_##n(a, b); return SPR_UNLIKELY(spr_any_bad(spr_mag(r))) ? spr_k(spr_x_##n(a, b)) : r; }
+#define SPR_R3(n) SPR_I V spr_r_##n(V a, V b, V c) { const V r = spr_##n(a, b, c); return SPR_UNLIKELY(spr_any_bad(spr_mag(r))) ? spr_k(spr_x_##n(a, b, c)) : r; }
+#define SPR_RC(n) SPR_I V spr_r_##n(V a, V b) { return SPR_UNLIKELY(spr_any_badc(spr_max(spr_mag(a), spr_mag(b)))) ? spr_k(spr_x_##n(a, b)) : spr_##n(a, b); }
 SPR_R2(fa) SPR_R2(fs) SPR_R2(fm) SPR_R3(fma) SPR_R3(fms) SPR_R3(fnms) SPR_RC(fcgt) SPR_RC(fceq) SPR_RC(fcmgt) SPR_RC(fcmeq)
 
 /* ---- everything else: spu_helpers.h, which does not depend on the rounding mode ---- */
@@ -231,17 +290,33 @@ SPR_I V spr_sf(V a, V b) { return _mm_sub_epi32(b, a); }
 SPR_I V spr_and(V a, V b) { return _mm_and_si128(a, b); }
 SPR_I V spr_or(V a, V b)  { return _mm_or_si128(a, b); }
 SPR_I V spr_xor(V a, V b) { return _mm_xor_si128(a, b); }
-SPR_I V spr_not(V a) { return _mm_xor_si128(a, _mm_set1_epi32(-1)); }
+SPR_I V spr_not(V a) {
+#if defined(__aarch64__)
+    return vmvnq_u32(a);
+#else
+    return _mm_xor_si128(a, _mm_set1_epi32(-1));
+#endif
+}
 SPR_I V spr_nor(V a, V b) { return spr_not(_mm_or_si128(a, b)); }
 SPR_I V spr_nand(V a, V b) { return spr_not(_mm_and_si128(a, b)); }
 SPR_I V spr_andc(V a, V b) { return _mm_andnot_si128(b, a); }
-SPR_I V spr_orc(V a, V b)  { return _mm_or_si128(a, spr_not(b)); }
+SPR_I V spr_orc(V a, V b)  {
+#if defined(__aarch64__)
+    return vornq_u32(a, b);
+#else
+    return _mm_or_si128(a, spr_not(b));
+#endif
+}
 SPR_I V spr_eqv(V a, V b)  { return spr_not(_mm_xor_si128(a, b)); }
 SPR_I V spr_ceq(V a, V b)  { return _mm_cmpeq_epi32(a, b); }
 SPR_I V spr_cgt(V a, V b)  { return _mm_cmpgt_epi32(a, b); }
 SPR_I V spr_clgt(V a, V b) {
+#if defined(__aarch64__)
+    return vcgtq_u32(a, b);
+#else
     const V k = _mm_set1_epi32((int)0x80000000u);
     return _mm_cmpgt_epi32(_mm_xor_si128(a, k), _mm_xor_si128(b, k));
+#endif
 }
 SPR_I V spr_ai(V a, int i)   { return _mm_add_epi32(a, _mm_set1_epi32(i)); }
 SPR_I V spr_sfi(V a, int i)  { return _mm_sub_epi32(_mm_set1_epi32(i), a); }
@@ -255,16 +330,70 @@ SPR_I V spr_shli(V a, int i) { i &= 0x3F; return i > 31 ? _mm_setzero_si128() : 
 SPR_I V spr_rotmi(V a, int i) { i = (0 - i) & 0x3F; return i > 31 ? _mm_setzero_si128() : _mm_srli_epi32(a, i); }
 SPR_I V spr_rotmai(V a, int i) { i = (0 - i) & 0x3F; return _mm_srai_epi32(a, i > 31 ? 31 : i); }
 SPR_I V spr_roti(V a, int i) { i &= 31; return i ? _mm_or_si128(_mm_slli_epi32(a, i), _mm_srli_epi32(a, 32 - i)) : a; }
-SPR_I V spr_selb(V a, V b, V c) { return _mm_or_si128(_mm_andnot_si128(c, a), _mm_and_si128(c, b)); }
+SPR_I V spr_selb(V a, V b, V c) {
+#if defined(__aarch64__)
+    return vbslq_u32(c, b, a);
+#else
+    return _mm_or_si128(_mm_andnot_si128(c, a), _mm_and_si128(c, b));
+#endif
+}
 /* selb with a mask whose lanes are all ones or all zeros (a compare's result) */
-SPR_I V spr_selw(V a, V b, V c) { return spr_i(_mm_blendv_ps(spr_f(a), spr_f(b), spr_f(c))); }
-SPR_I V spr_mpy(V a, V b)   { return _mm_madd_epi16(_mm_and_si128(a, _mm_set1_epi32(0xFFFF)), b); }
-SPR_I V spr_mpyu(V a, V b)  { const V k = _mm_set1_epi32(0xFFFF); return _mm_mullo_epi32(_mm_and_si128(a, k), _mm_and_si128(b, k)); }
-SPR_I V spr_mpyh(V a, V b)  { return _mm_slli_epi32(_mm_mullo_epi16(_mm_srli_epi32(a, 16), b), 16); }
-SPR_I V spr_mpyi(V a, int i) { return _mm_madd_epi16(_mm_and_si128(a, _mm_set1_epi32(0xFFFF)), _mm_set1_epi32(i & 0xFFFF)); }
-SPR_I V spr_mpyui(V a, int i) { return _mm_mullo_epi32(_mm_and_si128(a, _mm_set1_epi32(0xFFFF)), _mm_set1_epi32(i & 0xFFFF)); }
-SPR_I V spr_xsbh(V a) { return _mm_srai_epi16(_mm_slli_epi16(a, 8), 8); }
-SPR_I V spr_xshw(V a) { return _mm_srai_epi32(_mm_slli_epi32(a, 16), 16); }
+SPR_I V spr_selw(V a, V b, V c) {
+#if defined(__aarch64__)
+    return vbslq_u32(c, b, a);
+#else
+    return spr_i(_mm_blendv_ps(spr_f(a), spr_f(b), spr_f(c)));
+#endif
+}
+SPR_I V spr_mpy(V a, V b) {
+#if defined(__aarch64__)
+    return vreinterpretq_u32_s32(vmull_s16(vmovn_s32(vreinterpretq_s32_u32(a)), vmovn_s32(vreinterpretq_s32_u32(b))));
+#else
+    return _mm_madd_epi16(_mm_and_si128(a, _mm_set1_epi32(0xFFFF)), b);
+#endif
+}
+SPR_I V spr_mpyu(V a, V b) {
+#if defined(__aarch64__)
+    return vmull_u16(vmovn_u32(a), vmovn_u32(b));
+#else
+    const V k = _mm_set1_epi32(0xFFFF); return _mm_mullo_epi32(_mm_and_si128(a, k), _mm_and_si128(b, k));
+#endif
+}
+SPR_I V spr_mpyh(V a, V b) {
+#if defined(__aarch64__)
+    return vshlq_n_u32(vreinterpretq_u32_s32(vmull_s16(vshrn_n_s32(vreinterpretq_s32_u32(a), 16), vmovn_s32(vreinterpretq_s32_u32(b)))), 16);
+#else
+    return _mm_slli_epi32(_mm_mullo_epi16(_mm_srli_epi32(a, 16), b), 16);
+#endif
+}
+SPR_I V spr_mpyi(V a, int i) {
+#if defined(__aarch64__)
+    return vreinterpretq_u32_s32(vmull_s16(vmovn_s32(vreinterpretq_s32_u32(a)), vdup_n_s16((int16_t)i)));
+#else
+    return _mm_madd_epi16(_mm_and_si128(a, _mm_set1_epi32(0xFFFF)), _mm_set1_epi32(i & 0xFFFF));
+#endif
+}
+SPR_I V spr_mpyui(V a, int i) {
+#if defined(__aarch64__)
+    return vmull_u16(vmovn_u32(a), vdup_n_u16((uint16_t)i));
+#else
+    return _mm_mullo_epi32(_mm_and_si128(a, _mm_set1_epi32(0xFFFF)), _mm_set1_epi32(i & 0xFFFF));
+#endif
+}
+SPR_I V spr_xsbh(V a) {
+#if defined(__aarch64__)
+    return vreinterpretq_u32_s16(vshrq_n_s16(vshlq_n_s16(vreinterpretq_s16_u32(a), 8), 8));
+#else
+    return _mm_srai_epi16(_mm_slli_epi16(a, 8), 8);
+#endif
+}
+SPR_I V spr_xshw(V a) {
+#if defined(__aarch64__)
+    return vreinterpretq_u32_s32(vshrq_n_s32(vshlq_n_s32(vreinterpretq_s32_u32(a), 16), 16));
+#else
+    return _mm_srai_epi32(_mm_slli_epi32(a, 16), 16);
+#endif
+}
 SPR_I V spr_ah(V a, V b)  { return _mm_add_epi16(a, b); }
 SPR_I V spr_sfh(V a, V b) { return _mm_sub_epi16(b, a); }
 SPR_I V spr_ahi(V a, int i) { return _mm_add_epi16(a, _mm_set1_epi16((short)i)); }
@@ -272,19 +401,302 @@ SPR_I V spr_ceqb(V a, V b) { return _mm_cmpeq_epi8(a, b); }
 SPR_I V spr_ceqh(V a, V b) { return _mm_cmpeq_epi16(a, b); }
 SPR_I V spr_ceqbi(V a, int i) { return _mm_cmpeq_epi8(a, _mm_set1_epi8((char)i)); }
 SPR_I V spr_ceqhi(V a, int i) { return _mm_cmpeq_epi16(a, _mm_set1_epi16((short)i)); }
+#if defined(__aarch64__)
+SPR_I V spr_cgth(V a, V b)   { return vreinterpretq_u32_u16(vcgtq_s16(vreinterpretq_s16_u32(a), vreinterpretq_s16_u32(b))); }
+SPR_I V spr_cgtb(V a, V b)   { return vreinterpretq_u32_u8(vcgtq_s8(vreinterpretq_s8_u32(a), vreinterpretq_s8_u32(b))); }
+SPR_I V spr_clgth(V a, V b)  { return vreinterpretq_u32_u16(vcgtq_u16(vreinterpretq_u16_u32(a), vreinterpretq_u16_u32(b))); }
+SPR_I V spr_clgtb(V a, V b)  { return vreinterpretq_u32_u8(vcgtq_u8(vreinterpretq_u8_u32(a), vreinterpretq_u8_u32(b))); }
+SPR_I V spr_cgthi(V a, int i){ return vreinterpretq_u32_u16(vcgtq_s16(vreinterpretq_s16_u32(a), vdupq_n_s16((int16_t)i))); }
+SPR_I V spr_cgtbi(V a, int i){ return vreinterpretq_u32_u8(vcgtq_s8(vreinterpretq_s8_u32(a), vdupq_n_s8((int8_t)i))); }
+SPR_I V spr_clgthi(V a, int i){ return vreinterpretq_u32_u16(vcgtq_u16(vreinterpretq_u16_u32(a), vdupq_n_u16((uint16_t)i))); }
+SPR_I V spr_clgtbi(V a, int i){ return vreinterpretq_u32_u8(vcgtq_u8(vreinterpretq_u8_u32(a), vdupq_n_u8((uint8_t)i))); }
+SPR_I V spr_andhi(V a, int i){ return vandq_u32(a, vdupq_n_u32((uint32_t)(uint16_t)i * 0x00010001u)); }
+SPR_I V spr_andbi(V a, int i){ return vandq_u32(a, vdupq_n_u32((uint32_t)(uint8_t)i * 0x01010101u)); }
+SPR_I V spr_orhi(V a, int i) { return vorrq_u32(a, vdupq_n_u32((uint32_t)(uint16_t)i * 0x00010001u)); }
+SPR_I V spr_orbi(V a, int i) { return vorrq_u32(a, vdupq_n_u32((uint32_t)(uint8_t)i * 0x01010101u)); }
+SPR_I V spr_xorhi(V a, int i){ return veorq_u32(a, vdupq_n_u32((uint32_t)(uint16_t)i * 0x00010001u)); }
+SPR_I V spr_xorbi(V a, int i){ return veorq_u32(a, vdupq_n_u32((uint32_t)(uint8_t)i * 0x01010101u)); }
+SPR_I V spr_sfhi(V a, int i) { return vreinterpretq_u32_u16(vsubq_u16(vdupq_n_u16((uint16_t)i), vreinterpretq_u16_u32(a))); }
+SPR_I V spr_mpyhh(V a, V b)  { return vreinterpretq_u32_s32(vmull_s16(vshrn_n_s32(vreinterpretq_s32_u32(a), 16), vshrn_n_s32(vreinterpretq_s32_u32(b), 16))); }
+SPR_I V spr_mpyhhu(V a, V b) { return vmull_u16(vshrn_n_u32(a, 16), vshrn_n_u32(b, 16)); }
+SPR_I V spr_absdb(V a, V b)  { return vreinterpretq_u32_u8(vabdq_u8(vreinterpretq_u8_u32(a), vreinterpretq_u8_u32(b))); }
+SPR_I V spr_avgb(V a, V b)   { return vreinterpretq_u32_u8(vrhaddq_u8(vreinterpretq_u8_u32(a), vreinterpretq_u8_u32(b))); }
+SPR_I V spr_clz(V a)         { return vclzq_u32(a); }
+SPR_I V spr_cntb(V a)        { return vreinterpretq_u32_u8(vcntq_u8(vreinterpretq_u8_u32(a))); }
+SPR_I V spr_gb(V a) {
+    const uint32x4_t b = vsubq_u32(vdupq_n_u32(0u), vandq_u32(a, vdupq_n_u32(1u)));
+    const uint32_t m = vaddvq_u32(vandq_u32(b, (uint32x4_t){ 8u, 4u, 2u, 1u }));
+    return vsetq_lane_u32(m, vdupq_n_u32(0u), 0);
+}
+SPR_I V spr_fsm(V a) { return vtstq_u32(vdupq_laneq_u32(a, 0), (uint32x4_t){ 8u, 4u, 2u, 1u }); }
+SPR_I V spr_shl(V a, V b)    { return vshlq_u32(a, vreinterpretq_s32_u32(vandq_u32(b, vdupq_n_u32(0x3Fu)))); }
+SPR_I V spr_rotm(V a, V b)   { return vshlq_u32(a, vnegq_s32(vreinterpretq_s32_u32(vandq_u32(vsubq_u32(vdupq_n_u32(0u), b), vdupq_n_u32(0x3Fu))))); }
+SPR_I V spr_rotma(V a, V b)  { return vreinterpretq_u32_s32(vshlq_s32(vreinterpretq_s32_u32(a), vnegq_s32(vreinterpretq_s32_u32(vandq_u32(vsubq_u32(vdupq_n_u32(0u), b), vdupq_n_u32(0x3Fu)))))); }
+/* Under SPR_CSR_RZ (FPCR = FZ | RZ), AArch64 SCVTF/UCVTF matches SPU csflt/cuflt bit-for-bit for i8 in [123..155]
+ * (0..32 fractional bits) and [156..173] (exact power-of-two scale, never overflows or underflows). */
+SPR_I V spr_csflt(V a, int i8) {
+    const int k = i8 & 0xFF;
+    if (__builtin_constant_p(i8) && k == 155)
+        return vreinterpretq_u32_f32(vcvtq_f32_s32(vreinterpretq_s32_u32(a)));
+    if (__builtin_constant_p(i8) && k >= 123 && k <= 173) {
+        const float32x4_t f = vcvtq_f32_s32(vreinterpretq_s32_u32(a));
+        return vreinterpretq_u32_f32(vmulq_f32(f, vreinterpretq_f32_u32(vdupq_n_u32((uint32_t)(127 + (k - 155)) << 23))));
+    }
+    return spr_v(spu_csflt(spr_u(a), i8));
+}
+SPR_I V spr_cuflt(V a, int i8) {
+    const int k = i8 & 0xFF;
+    if (__builtin_constant_p(i8) && k == 155)
+        return vreinterpretq_u32_f32(vcvtq_f32_u32(a));
+    if (__builtin_constant_p(i8) && k >= 123 && k <= 173) {
+        const float32x4_t f = vcvtq_f32_u32(a);
+        return vreinterpretq_u32_f32(vmulq_f32(f, vreinterpretq_f32_u32(vdupq_n_u32((uint32_t)(127 + (k - 155)) << 23))));
+    }
+    return spr_v(spu_cuflt(spr_u(a), i8));
+}
+/* Under SPR_CSR_RZ (FPCR = FZ | RZ), AArch64 FCVTZS/FCVTZU matches SPU cflts/cfltu bit-for-bit
+ * for all finite floats (exp in 0..254) and i8 in [46..255]: subnormals flush to 0, overflow under
+ * RZ saturates to +/-FLT_MAX which FCVTZS/FCVTZU saturates identically to SPU. Exp-255 falls back. */
+SPR_I V spr_cflts(V a, int i8) {
+    const int k = i8 & 0xFF;
+    if (__builtin_constant_p(i8) && k >= 46) {
+        if (!SPR_UNLIKELY(spr_any_badc(spr_mag(a)))) {
+            float32x4_t f = vreinterpretq_f32_u32(a);
+            if (k != 173)
+                f = vmulq_f32(f, vreinterpretq_f32_u32(vdupq_n_u32((uint32_t)(127 + (173 - k)) << 23)));
+            return vreinterpretq_u32_s32(vcvtq_s32_f32(f));
+        }
+    }
+    return spr_v(spu_cflts_exact(spr_u(a), i8));
+}
+SPR_I V spr_cfltu(V a, int i8) {
+    const int k = i8 & 0xFF;
+    if (__builtin_constant_p(i8) && k >= 46) {
+        if (!SPR_UNLIKELY(spr_any_badc(spr_mag(a)))) {
+            float32x4_t f = vreinterpretq_f32_u32(a);
+            if (k != 173)
+                f = vmulq_f32(f, vreinterpretq_f32_u32(vdupq_n_u32((uint32_t)(127 + (173 - k)) << 23)));
+            return vcvtq_u32_f32(f);
+        }
+    }
+    return spr_v(spu_cfltu_exact(spr_u(a), i8));
+}
+/* Pure-NEON frest / frsqest / fi (zero GPR roundtrips, zero scalar lane loads, bit-exact for all 2^32) */
+static const uint8_t spr_frest_b0[32] = {
+    0xE0, 0xA6, 0x72, 0x40, 0x12, 0xEA, 0xC4, 0xA0, 0x7E, 0x62, 0x44, 0x2A, 0x12, 0xFA, 0xE4, 0xD2,
+    0xBE, 0xAC, 0x9A, 0x8E, 0x76, 0x76, 0x5A, 0x5A, 0x43, 0x43, 0x2D, 0x2D, 0x1A, 0x1A, 0x07, 0x07
+};
+static const uint8_t spr_frest_b1[32] = {
+    0xFB, 0x87, 0xEF, 0x8B, 0x8B, 0x3A, 0x92, 0x4A, 0xCA, 0x92, 0x0A, 0xD6, 0x2E, 0xFD, 0x15, 0xF1,
+    0xA9, 0x85, 0xD5, 0xBD, 0x85, 0x85, 0xAD, 0xAD, 0x45, 0x45, 0x39, 0x39, 0x85, 0x85, 0x1D, 0x1D
+};
+static const uint8_t spr_frest_b2[32] = {
+    0x7F, 0x7F, 0x70, 0x70, 0x63, 0x63, 0x57, 0x57, 0x4C, 0x4C, 0x43, 0x42, 0x3A, 0x39, 0x32, 0x31,
+    0x2A, 0x2A, 0x23, 0x23, 0x1D, 0x1D, 0x17, 0x17, 0x12, 0x12, 0x0D, 0x0D, 0x08, 0x08, 0x04, 0x04
+};
+static const uint8_t spr_frsq_b0[64] = {
+    0x60, 0x54, 0x3D, 0x3D, 0x23, 0x23, 0x0D, 0x0D, 0xF9, 0xF9, 0xE9, 0xE9, 0xD9, 0xD9, 0xCB, 0xCB,
+    0xC0, 0xC0, 0xB3, 0xB3, 0xAA, 0xAA, 0xA1, 0xA1, 0x98, 0x98, 0x91, 0x91, 0x89, 0x89, 0x83, 0x83,
+    0xF4, 0xDE, 0xC8, 0xBA, 0x9C, 0x9C, 0x7C, 0x7C, 0x61, 0x61, 0x49, 0x49, 0x33, 0x33, 0x1F, 0x1F,
+    0x0F, 0x0F, 0xFE, 0xFE, 0xF0, 0xF0, 0xE4, 0xE4, 0xD7, 0xD7, 0xCC, 0xCC, 0xC3, 0xC3, 0xBA, 0xBA
+};
+static const uint8_t spr_frsq_b1[64] = {
+    0x01, 0xE9, 0x99, 0x99, 0xA5, 0xA5, 0x19, 0x19, 0xE4, 0xE4, 0x00, 0x00, 0x5C, 0x5C, 0xF8, 0xF8,
+    0xCC, 0xCC, 0xCC, 0xCC, 0x00, 0x00, 0x58, 0x58, 0xD4, 0xD4, 0x74, 0x74, 0x30, 0x30, 0x0C, 0x0C,
+    0xFD, 0xD1, 0x59, 0x3D, 0x55, 0x55, 0xE5, 0xE5, 0xF5, 0xF5, 0x71, 0x71, 0x4D, 0x4D, 0x81, 0x81,
+    0x05, 0x05, 0xC8, 0xC8, 0xD0, 0xD0, 0x10, 0x10, 0x80, 0x80, 0x24, 0x24, 0xF4, 0xF4, 0xE8, 0xE8
+};
+static const uint8_t spr_frsq_b2[64] = {
+    0x35, 0x34, 0x2F, 0x2F, 0x2A, 0x2A, 0x26, 0x26, 0x21, 0x21, 0x1E, 0x1E, 0x1A, 0x1A, 0x16, 0x16,
+    0x13, 0x13, 0x10, 0x10, 0x0E, 0x0E, 0x0B, 0x0B, 0x08, 0x08, 0x06, 0x06, 0x04, 0x04, 0x02, 0x02,
+    0x7F, 0x7F, 0x78, 0x78, 0x71, 0x71, 0x6A, 0x6A, 0x64, 0x64, 0x5F, 0x5F, 0x5A, 0x5A, 0x55, 0x55,
+    0x51, 0x51, 0x4C, 0x4C, 0x48, 0x48, 0x45, 0x45, 0x41, 0x41, 0x3E, 0x3E, 0x3A, 0x3A, 0x37, 0x37
+};
+SPR_I V spr_frest(V a) {
+    const uint32x4_t sg = vandq_u32(a, vdupq_n_u32(0x80000000u));
+    const uint32x4_t e  = vandq_u32(vshrq_n_u32(a, 23), vdupq_n_u32(0xFFu));
+    const uint32x4_t re = vbslq_u32(vceqzq_u32(e), vdupq_n_u32(255u), vqsubq_u32(vdupq_n_u32(253u), e));
+    const uint8x16_t ib = vreinterpretq_u8_u32(vorrq_u32(vandq_u32(vshrq_n_u32(a, 18), vdupq_n_u32(0x1Fu)), vdupq_n_u32(0xFFFFFF00u)));
+    uint32x4_t fr = vreinterpretq_u32_u8(vqtbl2q_u8(vld1q_u8_x2(spr_frest_b0), ib));
+    fr = vsliq_n_u32(fr, vreinterpretq_u32_u8(vqtbl2q_u8(vld1q_u8_x2(spr_frest_b1), ib)), 8);
+    fr = vsliq_n_u32(fr, vreinterpretq_u32_u8(vqtbl2q_u8(vld1q_u8_x2(spr_frest_b2), ib)), 16);
+    return vorrq_u32(sg, vorrq_u32(vshlq_n_u32(re, 23), fr));
+}
+SPR_I V spr_frsqest(V a) {
+    const uint32x4_t e  = vandq_u32(vshrq_n_u32(a, 23), vdupq_n_u32(0xFFu));
+    uint32x4_t re = vsubq_u32(vdupq_n_u32(190u), vshrq_n_u32(vaddq_u32(e, vdupq_n_u32(1u)), 1));
+    re = vbslq_u32(vceqzq_u32(e), vdupq_n_u32(0xFFu), re);
+    const uint8x16_t ib = vreinterpretq_u8_u32(vorrq_u32(vandq_u32(vshrq_n_u32(a, 18), vdupq_n_u32(0x3Fu)), vdupq_n_u32(0xFFFFFF00u)));
+    uint32x4_t fr = vreinterpretq_u32_u8(vqtbl4q_u8(vld1q_u8_x4(spr_frsq_b0), ib));
+    fr = vsliq_n_u32(fr, vreinterpretq_u32_u8(vqtbl4q_u8(vld1q_u8_x4(spr_frsq_b1), ib)), 8);
+    fr = vsliq_n_u32(fr, vreinterpretq_u32_u8(vqtbl4q_u8(vld1q_u8_x4(spr_frsq_b2), ib)), 16);
+    return vorrq_u32(vshlq_n_u32(re, 23), fr);
+}
+SPR_I V spr_fi(V a, V b) {
+    const uint32x4_t y    = vandq_u32(a, vdupq_n_u32(0x7FFFFu));
+    const uint32x4_t hi   = vshlq_n_u32(vandq_u32(vshrq_n_u32(b, 10), vdupq_n_u32(0x1FFFu)), 19);
+    const uint32x4_t p    = vmulq_u32(vandq_u32(b, vdupq_n_u32(0x3FFu)), y);
+    const uint32x4_t d    = vsubq_u32(hi, p);
+    const uint32x4_t brw  = vcltq_u32(hi, p);
+    const uint32x4_t frac = vandq_u32(vbslq_u32(brw, vshrq_n_u32(d, 8), vshrq_n_u32(d, 9)), vdupq_n_u32(0x7FFFFFu));
+    const uint32x4_t e    = vandq_u32(vshrq_n_u32(b, 23), vdupq_n_u32(0xFFu));
+    const uint32x4_t e2   = vaddq_u32(e, brw);
+    const uint32x4_t zero = vorrq_u32(vceqzq_u32(e), vceqzq_u32(e2));
+    return vbicq_u32(vorrq_u32(vandq_u32(b, vdupq_n_u32(0x80000000u)), vorrq_u32(vshlq_n_u32(e2, 23), frac)), zero);
+}
+/* Lean direct-NEON shufb (vbic 0x60 maps >=0x80 out-of-range so tbl2 zeros automatically; 5 fewer ops) */
+SPR_I V spr_shufb(V a, V b, V c) {
+    uint8x16x2_t t;
+    t.val[0] = vrev32q_u8(vreinterpretq_u8_u32(a));
+    t.val[1] = vrev32q_u8(vreinterpretq_u8_u32(b));
+    const uint8x16_t p  = vrev32q_u8(vreinterpretq_u8_u32(c));
+    const uint8x16_t r  = vqtbl2q_u8(t, vbicq_u8(p, vdupq_n_u8(0x60u)));
+    const uint8x16_t c0 = vcgeq_u8(p, vdupq_n_u8(0xC0u));
+    const uint8x16_t e0 = vcgeq_u8(p, vdupq_n_u8(0xE0u));
+    const uint8x16_t fl = vbicq_u8(c0, vandq_u8(e0, vdupq_n_u8(0x7Fu)));
+    return vreinterpretq_u32_u8(vrev32q_u8(vorrq_u8(r, fl)));
+}
+/* Single-source shufb(a, a, c): 1-cycle vqtbl1q_u8 + single vrev32 */
+SPR_I V spr_shufb1(V a, V c) {
+    const uint8x16_t t  = vrev32q_u8(vreinterpretq_u8_u32(a));
+    const uint8x16_t p  = vrev32q_u8(vreinterpretq_u8_u32(c));
+    const uint8x16_t r  = vqtbl1q_u8(t, vbicq_u8(p, vdupq_n_u8(0x70u)));
+    const uint8x16_t c0 = vcgeq_u8(p, vdupq_n_u8(0xC0u));
+    const uint8x16_t e0 = vcgeq_u8(p, vdupq_n_u8(0xE0u));
+    const uint8x16_t fl = vbicq_u8(c0, vandq_u8(e0, vdupq_n_u8(0x7Fu)));
+    return vreinterpretq_u32_u8(vrev32q_u8(vorrq_u8(r, fl)));
+}
+/* 1-cycle table loads for cbd / chd / cwd / cdd and cbx / chx / cwx / cdx */
+static const uint32_t spr_cwd_tbl[4][4] = {
+    { 0x00010203u, 0x14151617u, 0x18191A1Bu, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x00010203u, 0x18191A1Bu, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x14151617u, 0x00010203u, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x14151617u, 0x18191A1Bu, 0x00010203u }
+};
+static const uint32_t spr_cdd_tbl[2][4] = {
+    { 0x00010203u, 0x04050607u, 0x18191A1Bu, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x14151617u, 0x00010203u, 0x04050607u }
+};
+static const uint32_t spr_chd_tbl[8][4] = {
+    { 0x02031213u, 0x14151617u, 0x18191A1Bu, 0x1C1D1E1Fu },
+    { 0x10110203u, 0x14151617u, 0x18191A1Bu, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x02031617u, 0x18191A1Bu, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x14150203u, 0x18191A1Bu, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x14151617u, 0x02031A1Bu, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x14151617u, 0x18190203u, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x14151617u, 0x18191A1Bu, 0x02031E1Fu },
+    { 0x10111213u, 0x14151617u, 0x18191A1Bu, 0x1C1D0203u }
+};
+static const uint32_t spr_cbd_tbl[16][4] = {
+    { 0x03111213u, 0x14151617u, 0x18191A1Bu, 0x1C1D1E1Fu },
+    { 0x10031213u, 0x14151617u, 0x18191A1Bu, 0x1C1D1E1Fu },
+    { 0x10110313u, 0x14151617u, 0x18191A1Bu, 0x1C1D1E1Fu },
+    { 0x10111203u, 0x14151617u, 0x18191A1Bu, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x03151617u, 0x18191A1Bu, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x14031617u, 0x18191A1Bu, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x14150317u, 0x18191A1Bu, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x14151603u, 0x18191A1Bu, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x14151617u, 0x03191A1Bu, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x14151617u, 0x18031A1Bu, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x14151617u, 0x1819031Bu, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x14151617u, 0x18191A03u, 0x1C1D1E1Fu },
+    { 0x10111213u, 0x14151617u, 0x18191A1Bu, 0x031D1E1Fu },
+    { 0x10111213u, 0x14151617u, 0x18191A1Bu, 0x1C031E1Fu },
+    { 0x10111213u, 0x14151617u, 0x18191A1Bu, 0x1C1D031Fu },
+    { 0x10111213u, 0x14151617u, 0x18191A1Bu, 0x1C1D1E03u }
+};
+SPR_I V spr_cwd(V a, int i) { return vld1q_u32(spr_cwd_tbl[((vgetq_lane_u32(a, 0) + (uint32_t)i) >> 2) & 3u]); }
+SPR_I V spr_cdd(V a, int i) { return vld1q_u32(spr_cdd_tbl[((vgetq_lane_u32(a, 0) + (uint32_t)i) >> 3) & 1u]); }
+SPR_I V spr_chd(V a, int i) { return vld1q_u32(spr_chd_tbl[((vgetq_lane_u32(a, 0) + (uint32_t)i) >> 1) & 7u]); }
+SPR_I V spr_cbd(V a, int i) { return vld1q_u32(spr_cbd_tbl[(vgetq_lane_u32(a, 0) + (uint32_t)i) & 15u]); }
+SPR_I V spr_cwx(V a, V b)   { return vld1q_u32(spr_cwd_tbl[((vgetq_lane_u32(a, 0) + vgetq_lane_u32(b, 0)) >> 2) & 3u]); }
+SPR_I V spr_cdx(V a, V b)   { return vld1q_u32(spr_cdd_tbl[((vgetq_lane_u32(a, 0) + vgetq_lane_u32(b, 0)) >> 3) & 1u]); }
+SPR_I V spr_chx(V a, V b)   { return vld1q_u32(spr_chd_tbl[((vgetq_lane_u32(a, 0) + vgetq_lane_u32(b, 0)) >> 1) & 7u]); }
+SPR_I V spr_cbx(V a, V b)   { return vld1q_u32(spr_cbd_tbl[(vgetq_lane_u32(a, 0) + vgetq_lane_u32(b, 0)) & 15u]); }
+/* Direct-NEON quadword byte shifts/rotates & halfword shifts */
+static const uint8_t spr_iota_u8[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+SPR_I V spr_rotqbyi(V a, int i) {
+    const uint32_t n = (uint32_t)i & 15u;
+    if (n == 0u) return a;
+    if (n == 4u) return vextq_u32(a, a, 1);
+    if (n == 8u) return vextq_u32(a, a, 2);
+    if (n == 12u) return vextq_u32(a, a, 3);
+    const uint8x16_t b = vrev32q_u8(vreinterpretq_u8_u32(a));
+    return vreinterpretq_u32_u8(vrev32q_u8(vqtbl1q_u8(b, vandq_u8(vaddq_u8(vld1q_u8(spr_iota_u8), vdupq_n_u8((uint8_t)n)), vdupq_n_u8(15u)))));
+}
+SPR_I V spr_shlqbyi(V a, int i) {
+    const uint32_t n = (uint32_t)i & 31u;
+    if (n == 0u) return a;
+    if (n >= 16u) return vdupq_n_u32(0u);
+    if (n == 4u) return vextq_u32(a, vdupq_n_u32(0u), 1);
+    if (n == 8u) return vextq_u32(a, vdupq_n_u32(0u), 2);
+    if (n == 12u) return vextq_u32(a, vdupq_n_u32(0u), 3);
+    const uint8x16_t b = vrev32q_u8(vreinterpretq_u8_u32(a));
+    return vreinterpretq_u32_u8(vrev32q_u8(vqtbl1q_u8(b, vaddq_u8(vld1q_u8(spr_iota_u8), vdupq_n_u8((uint8_t)n)))));
+}
+SPR_I V spr_rotqmbyi(V a, int i) {
+    const uint32_t n = (0u - (uint32_t)i) & 31u;
+    if (n == 0u) return a;
+    if (n >= 16u) return vdupq_n_u32(0u);
+    if (n == 4u) return vextq_u32(vdupq_n_u32(0u), a, 3);
+    if (n == 8u) return vextq_u32(vdupq_n_u32(0u), a, 2);
+    if (n == 12u) return vextq_u32(vdupq_n_u32(0u), a, 1);
+    const uint8x16_t b = vrev32q_u8(vreinterpretq_u8_u32(a));
+    return vreinterpretq_u32_u8(vrev32q_u8(vqtbl1q_u8(b, vsubq_u8(vld1q_u8(spr_iota_u8), vdupq_n_u8((uint8_t)n)))));
+}
+SPR_I V spr_shlqby(V a, V b) {
+    const uint8_t n = (uint8_t)(vgetq_lane_u32(b, 0) & 31u);
+    const uint8x16_t x = vrev32q_u8(vreinterpretq_u8_u32(a));
+    return vreinterpretq_u32_u8(vrev32q_u8(vqtbl1q_u8(x, vaddq_u8(vld1q_u8(spr_iota_u8), vdupq_n_u8(n)))));
+}
+SPR_I V spr_rotqmby(V a, V b) {
+    const uint8_t n = (uint8_t)((0u - vgetq_lane_u32(b, 0)) & 31u);
+    const uint8x16_t x = vrev32q_u8(vreinterpretq_u8_u32(a));
+    return vreinterpretq_u32_u8(vrev32q_u8(vqtbl1q_u8(x, vsubq_u8(vld1q_u8(spr_iota_u8), vdupq_n_u8(n)))));
+}
+SPR_I V spr_shlhi(V a, int i) {
+    const int sh = i & 31;
+    return sh > 15 ? vdupq_n_u32(0u) : vreinterpretq_u32_u16(vshlq_u16(vreinterpretq_u16_u32(a), vdupq_n_s16((int16_t)sh)));
+}
+SPR_I V spr_rothmi(V a, int i) {
+    const int sh = (0 - i) & 31;
+    return sh > 15 ? vdupq_n_u32(0u) : vreinterpretq_u32_u16(vshlq_u16(vreinterpretq_u16_u32(a), vdupq_n_s16((int16_t)(-sh))));
+}
+SPR_I V spr_rotmhi(V a, int i) { return spr_rothmi(a, i); }
+SPR_I V spr_rotmahi(V a, int i) {
+    const int sh = (0 - i) & 31;
+    return vreinterpretq_u32_s16(vshlq_s16(vreinterpretq_s16_u32(a), vdupq_n_s16((int16_t)(-(sh > 15 ? 15 : sh)))));
+}
+SPR_I V spr_rothi(V a, int i) {
+    const int sh = i & 15;
+    if (!sh) return a;
+    const uint16x8_t h = vreinterpretq_u16_u32(a);
+    return vreinterpretq_u32_u16(vorrq_u16(vshlq_u16(h, vdupq_n_s16((int16_t)sh)), vshlq_u16(h, vdupq_n_s16((int16_t)(sh - 16)))));
+}
+#else
 SPR_H2(cgth) SPR_H2(cgtb) SPR_H2(clgth) SPR_H2(clgtb)
-SPR_H2(mpyhh) SPR_H2(mpys) SPR_H2(mpyhhu) SPR_H2(absdb) SPR_H2(avgb) SPR_H2(cg) SPR_H2(bg) SPR_H2(sumb) SPR_H2(fi)
-SPR_H2(shl) SPR_H2(shlh) SPR_H2(rot) SPR_H2(roth) SPR_H2(shlqbi) SPR_H2(rotqbi) SPR_H2(shlqby)
-SPR_H2(shlqbybi) SPR_H2(rotqbybi) SPR_H2(rotm) SPR_H2(rotma) SPR_H2(rothm) SPR_H2(rothma)
-SPR_H2(rotqmbi) SPR_H2(rotqmby) SPR_H2(rotqmbybi) SPR_H2(cbx) SPR_H2(chx) SPR_H2(cwx) SPR_H2(cdx)
-SPR_H1(clz) SPR_H1(cntb) SPR_H1(gb) SPR_H1(gbh) SPR_H1(gbb) SPR_H1(frsqest) SPR_H1(frest)
-SPR_H1(xswd) SPR_H1(orx) SPR_H1(fsm) SPR_H1(fsmh) SPR_H1(fsmb)
 SPR_HI(sfhi) SPR_HI(clgtbi) SPR_HI(clgthi) SPR_HI(cgthi) SPR_HI(cgtbi)
 SPR_HI(andhi) SPR_HI(andbi) SPR_HI(orhi) SPR_HI(orbi) SPR_HI(xorhi) SPR_HI(xorbi)
-SPR_HI(cflts) SPR_HI(cfltu) SPR_HI(csflt) SPR_HI(cuflt)
-SPR_HI(shlhi) SPR_HI(rothi) SPR_HI(rotmhi) SPR_HI(rotmahi) SPR_HI(shlqbyi) SPR_HI(rotqbyi) SPR_HI(shlqbii) SPR_HI(rotqbii)
-SPR_HI(rothmi) SPR_HI(rotqmbii) SPR_HI(rotqmbyi) SPR_HI(cbd) SPR_HI(chd) SPR_HI(cwd) SPR_HI(cdd)
-SPR_H3(shufb) SPR_H1(fesd)
+SPR_H2(mpyhh) SPR_H2(mpyhhu) SPR_H2(absdb) SPR_H2(avgb)
+SPR_H1(clz) SPR_H1(cntb) SPR_H1(gb) SPR_H1(fsm)
+SPR_H2(shl) SPR_H2(rotm) SPR_H2(rotma)
+SPR_HI(csflt) SPR_HI(cuflt) SPR_HI(cflts) SPR_HI(cfltu)
+SPR_H1(frest) SPR_H1(frsqest) SPR_H2(fi)
+SPR_H3(shufb) SPR_I V spr_shufb1(V a, V c) { return spr_shufb(a, a, c); }
+SPR_HI(cbd) SPR_HI(chd) SPR_HI(cwd) SPR_HI(cdd)
+SPR_H2(cbx) SPR_H2(chx) SPR_H2(cwx) SPR_H2(cdx)
+SPR_HI(rotqbyi) SPR_HI(shlqbyi) SPR_HI(rotqmbyi) SPR_H2(shlqby) SPR_H2(rotqmby)
+SPR_HI(shlhi) SPR_HI(rothi) SPR_HI(rotmhi) SPR_HI(rotmahi) SPR_HI(rothmi)
+#endif
+SPR_H2(mpys) SPR_H2(cg) SPR_H2(bg) SPR_H2(sumb)
+SPR_H2(shlh) SPR_H2(rot) SPR_H2(roth) SPR_H2(shlqbi) SPR_H2(rotqbi)
+SPR_H2(shlqbybi) SPR_H2(rotqbybi) SPR_H2(rothm) SPR_H2(rothma)
+SPR_H2(rotqmbi) SPR_H2(rotqmbybi)
+SPR_H1(gbh) SPR_H1(gbb)
+SPR_H1(xswd) SPR_H1(orx) SPR_H1(fsmh) SPR_H1(fsmb)
+SPR_HI(shlqbii) SPR_HI(rotqbii)
+SPR_HI(rotqmbii)
+SPR_H1(fesd)
 /* double precision rounds to nearest, with denormals: the caller's MXCSR for the one operation */
 #define SPR_D1(n) SPR_COLD V spr_##n(uint32_t csr, V a) { spr_csr(csr); const V r = spr_v(spu_##n(spr_u(a))); spr_csr(SPR_CSR_RZ); return r; }
 #define SPR_D2(n) SPR_COLD V spr_##n(uint32_t csr, V a, V b) { spr_csr(csr); const V r = spr_v(spu_##n(spr_u(a), spr_u(b))); spr_csr(SPR_CSR_RZ); return r; }
@@ -309,7 +721,11 @@ SPR_I uint32_t spr_ceqhi1(uint32_t a, uint32_t i) {
 }
 SPR_I uint32_t spr_ahi1(uint32_t a, uint32_t i) { return ((a + (i & 0xFFFFu)) & 0xFFFFu) | ((a & 0xFFFF0000u) + (i << 16)); }
 SPR_I V spr_insw1(uint32_t val, V old, uint32_t a) {
+#if defined(__aarch64__)
+    return vbslq_u32(vld1q_u32(spr_wmask[(a >> 2) & 3u]), vdupq_n_u32(val), old);
+#else
     return _mm_blendv_epi8(old, _mm_set1_epi32((int)val), _mm_load_si128((const __m128i*)spr_wmask[(a >> 2) & 3u]));
+#endif
 }
 
 /* ---- out of line exits ---- */

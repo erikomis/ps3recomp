@@ -1197,7 +1197,7 @@ CMPS = {"ceq", "cgt", "clgt", "ceqi", "cgti", "clgti"}
 
 class Val:
     """A value inside a block: a vector (name), scalars for some of its lanes (sl), a constant (const), or several."""
-    __slots__ = ("name", "const", "mz", "wm", "dep", "ins", "canon", "sl", "ld")
+    __slots__ = ("name", "const", "mz", "wm", "dep", "ins", "canon", "sl", "ld", "lde", "stw")
 
     def __init__(self, name=None, const=None, mz=False, wm=False, dep=False, sl=None):
         self.name, self.const, self.mz, self.wm, self.dep = name, const, mz, wm, dep
@@ -1205,6 +1205,8 @@ class Val:
         self.canon = None
         self.ins = None             # (kind, address scalar) for a mask made by cwd and the like
         self.ld = None              # the address of a load not yet made
+        self.lde = None             # canonical address key of delayed load (for spr_stw fusion)
+        self.stw = None             # (val_v, old_v, ad) for a delayed spr_insw awaiting a matching st
         if const is not None:
             self.wm = all(w in (0, M32) for w in const)
             self.sl = {k: "0x%Xu" % const[k] for k in range(4)}
@@ -1481,7 +1483,20 @@ class Emit:
     def vec(self, v):
         """v's vector."""
         if v.name is None:
-            if v.ld is not None:
+            if v.stw is not None:
+                val_v, old_v, ad = v.stw
+                v.stw = None
+                old_n = self.vec(old_v)
+                if val_v.name is None and 0 in val_v.sl:
+                    e = "spr_insw1(%s, %s, %s)" % (val_v.sl[0], old_n, ad)
+                else:
+                    e = "spr_insw(%s, %s, %s)" % (self.vec(val_v), old_n, ad)
+                t = self.tmp()
+                self.out("V %s = %s;" % (t, e))
+                if v.dep:
+                    self.pend.append((t, e))
+                v.name = t
+            elif v.ld is not None:
                 v.name = self.tmp()
                 self.out("V %s = spr_ld(ls, %s);" % (v.name, v.ld))
             elif v.const is not None:
@@ -1559,7 +1574,12 @@ class Emit:
                     e = "spr_mag(%s)" % ns[0]
                     for m in ns[1:]:
                         e = "spr_max(%s, spr_mag(%s))" % (e, m)
-                    parts.append("%s(%s)" % (f, e) if l == 15 else "(%s(%s) & %d)" % (f, e, l))
+                    if l == 15:
+                        parts.append(("spr_any_%s(%s)" % (f[4:], e)))
+                    elif l == 1:
+                        parts.append(("%s1(%s)" % (f, e)))
+                    else:
+                        parts.append("(%s(%s) & %d)" % (f, e, l))
             self.out("if (SPR_UNLIKELY(%s)) {" % " | ".join(parts))
             self.out("    SPR_SLOW;")
             if self.near:                                   # the exact forms use the host's operations too
@@ -1578,11 +1598,13 @@ class Emit:
         if any(v.dep for v in vs):
             self.commit()
 
-    def store_clears(self, base, disp):
+    def store_clears(self, base, disp, skip=None):
         """Memory changes: delayed loads that may read it are made first; loads off the same base at another
         displacement cannot (displacements are whole quadwords)."""
         keep = []
         for v, b, d in self.lds:
+            if v is skip:
+                continue
             if v.name is None and base is not None and b == base and d != disp:
                 keep.append((v, b, d))
             elif v.name is None:
@@ -1590,17 +1612,19 @@ class Emit:
         self.lds = keep
 
     def addr(self, o, base):
-        """(C text, constant or None, what the alias test compares)"""
+        """(C text, constant or None, what the alias test compares, exact quadword key)"""
         regs = [self.canon(self.get(r)) for r in base]
         self.sure(*regs)
         if all(v.const is not None for v in regs):
             c = (sum(v.const[0] for v in regs) + o.imm) & 0x3FFF0
-            return "0x%Xu" % c, c, ("", c)
+            return "0x%Xu" % c, c, ("", c), ("", c)
         parts = [self.scalar(v) for v in regs]
         e = " + ".join(parts)
         if o.imm:
             e += " + 0x%Xu" % (o.imm & M32)
-        return e, None, ((parts[0], o.imm) if len(parts) == 1 else (None, 0))
+        key = (parts[0], o.imm) if len(parts) == 1 else (None, 0)
+        qkey = (tuple(sorted(parts)), o.imm & M32)
+        return e, None, key, qkey
 
     def do_op(self, o, d):
         n = o.name
@@ -1691,9 +1715,17 @@ class Emit:
             return self.define("spr_rotqby_n(%s, %s)" % (self.vec(v), self.scalar(c)), deps=(v, c))
         if n == "shufb" and o.ins in ("w", "d") and src[2].ins is not None:
             kind, ad = src[2].ins
+            if kind == "w" and src[1].ld is not None and src[1].name is None and not src[1].dep:
+                v = Val(dep=src[0].dep)
+                v.stw = (src[0], src[1], ad)
+                if v.dep:
+                    self.deps.append(v)
+                return v
             if kind == "w" and src[0].name is None and 0 in src[0].sl:
                 return self.define("spr_insw1(%s, %s, %s)" % (src[0].sl[0], self.vec(src[1]), ad), deps=src)
             return self.define("spr_ins%s(%s, %s, %s)" % (kind, self.vec(src[0]), self.vec(src[1]), ad), deps=src)
+        if n == "shufb" and src[0] is src[1]:
+            return self.define("spr_shufb1(%s, %s)" % (self.vec(src[0]), self.vec(src[2])), deps=(src[0], src[2]))
         if n in ("cwd", "cdd", "cwx", "cdx"):
             ad = self.scalar(src[0]) + (" + 0x%Xu" % (o.imm & M32) if n in ("cwd", "cdd") else " + " + self.scalar(src[1]))
             at = None
@@ -1708,6 +1740,8 @@ class Emit:
         args = [self.vec(v) for v in src]
         if o.imm is not None:
             args.append(str(o.imm))
+        if n in ("csflt", "cuflt", "cflts", "cfltu"):
+            self.rz()
         if n in ROUNDED:
             self.rz()
             self.sure(*src)
@@ -1741,7 +1775,7 @@ class Emit:
                 elif o.kind == "op":
                     self.cur[o.d] = self.do_op(o, d)
                 else:
-                    e, c, key = self.addr(o, o.src)
+                    e, c, key, qkey = self.addr(o, o.src)
                     q = self.img.ro_quad(c) if c is not None else None
                     if q is not None:
                         self.consts.add(c)
@@ -1752,17 +1786,31 @@ class Emit:
                         self.out("const uint32_t %s = %s;" % (t, e))
                         v = Val()
                         v.ld = t
+                        v.lde = qkey
                         self.lds.append((v, key[0], key[1]))
                         self.cur[o.d] = v
             elif o.kind == "st":
                 v = self.canon(self.get(o.src[0]))
-                e, c, key = self.addr(o, o.src[1:])
+                e, c, key, qkey = self.addr(o, o.src[1:])
                 if c is not None:
                     self.img.stored.add(c)
-                self.sure(v)
-                n = self.vec(v)
-                self.store_clears(*key)
-                self.out("spr_st(ls, %s, %s);" % (e, n))
+                if (v.stw is not None and v.name is None and v.stw[1].name is None and
+                        v.stw[1].lde == qkey and
+                        not any(lget(rec[k], r) and self.cur.get(r) is v for r in self.cur)):
+                    val_v, old_v, ad = v.stw
+                    self.sure(val_v)
+                    w = self.scalar(val_v)
+                    old_live = any(
+                        lget(rec[k], r) and (x is old_v or (x.stw is not None and x.stw[1] is old_v))
+                        for r, x in self.cur.items() if x is not v)
+                    v.stw = None
+                    self.store_clears(*key, skip=None if old_live else old_v)
+                    self.out("spr_stw(ls, %s, %s, %s);" % (e, ad, w))
+                else:
+                    self.sure(v)
+                    n = self.vec(v)
+                    self.store_clears(*key)
+                    self.out("spr_st(ls, %s, %s);" % (e, n))
             elif o.kind == "fence":
                 self.store_clears(None, 0)
                 self.out("spu_arch_fence();")

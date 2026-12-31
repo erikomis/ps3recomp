@@ -1537,7 +1537,8 @@ static int vm_diag_init(void)
 {
     static const char* const vars[] = {
         "PPU_RWATCH", "PPU_FORCE_READ_ADDR", "YDKJ_RWATCH", "PPU_RVAL", "PPU_RVAL64",
-        "PPU_HOTMAP", "PPU_HOTREAD", "PPU_SPINBT", "PPU_WVAL", "PPU_WWATCH", "PT", 0 };
+        "PPU_HOTMAP", "PPU_HOTREAD", "PPU_SPINBT", "PPU_WVAL", "PPU_WWATCH", "PT",
+        "SPU_ATOM_EA", "PS3_NULL_SWEEP", 0 };
     int d = 0;
     for (int i = 0; vars[i]; i++) if (getenv(vars[i])) d = 1;
     g_vm_diag = d;
@@ -2064,6 +2065,8 @@ static inline void barrier_watch_hit(uint32_t a, uint32_t v, int width, void* ra
 /* PS3_COH_LOCKFREE=1: neither takes the line's stripe any more;
  * the store is made, fenced and the line's reservations broken, and an SPU
  * PUTLLC commits so that it cannot write over it (spu_coherency.c). */
+#undef vm_store_coh_locked
+#undef vm_store_coh_after
 extern "C" void vm_store_coh_locked(uint32_t ea, const void* src, uint32_t n)
 {
     spu_coh_store_reserved(vm_base + ea, ea, src, n);

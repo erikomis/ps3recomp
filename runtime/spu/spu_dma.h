@@ -16,6 +16,7 @@
 #define SPU_DMA_H
 
 #include "spu_context.h"
+#include "spu_coherency.h"
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include "../memory/guest_mem_atomic.h"
 #include <stdint.h>
@@ -747,6 +748,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
          * ring instead of printing -- DMA fills of watched buffers are
          * frequent and the print path is unbounded (T-0001: boot7's 3.3 GB
          * log); the ring keeps the tail so the fault dump still sees it. */
+#ifndef SPU_LS_NO_DIAG
         { int _n; unsigned* _w = spu_ls_watch_list(&_n);
           for (int _i = 0; _i < _n; _i++) {
               if (_w[_i] >= lsa && _w[_i] < lsa + size) {
@@ -761,6 +763,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                   }
               }
           } }
+#endif
     } else if (mfc_is_put(cmd)) {
         /* PUT: local store -> main memory.
          *
@@ -799,11 +802,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                 spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
             uint32_t a0 = (uint32_t)ea & ~127u;
             uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
-            int span_reserved = 0;
-            for (uint32_t a = a0; ; a += 128u) {
-                if (spu_coh_is_reserved(a)) { span_reserved = 1; break; }
-                if (a == a1) break;
-            }
+            int span_reserved = spu_coh_span_reserved((uint32_t)ea, size);
             /* Words to store last: a self-JUMP park of the RSX walker under
              * this PUT (g_spu_put_order_hook, GCM_SPU_PUT_PARK_LAST). */
             uint32_t last_offs[8]; int n_last = 0;
@@ -836,14 +835,16 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
             } else {
                 if (n_last) gm_copy_to_words_last((uint8_t*)ea_ptr, ls_ptr, size, last_offs, n_last);
                 else gm_copy_to((uint8_t*)ea_ptr, ls_ptr, size);
-                for (uint32_t a = a0; ; a += 128u) {
-                    if (spu_coh_is_reserved(a)) {
-                        const uint64_t llm = spu_lockline_mask_ea(a);
-                        spu_lockline_lock_mask(llm);
-                        spu_coh_notify_write_except(a, spu);
-                        spu_lockline_unlock_mask(llm);
+                if (__builtin_expect(spu_coh_span_reserved((uint32_t)ea, size), 0)) {
+                    for (uint32_t a = a0; ; a += 128u) {
+                        if (spu_coh_is_reserved(a)) {
+                            const uint64_t llm = spu_lockline_mask_ea(a);
+                            spu_lockline_lock_mask(llm);
+                            spu_coh_notify_write_except(a, spu);
+                            spu_lockline_unlock_mask(llm);
+                        }
+                        if (a == a1) break;
                     }
-                    if (a == a1) break;
                 }
             }
         }

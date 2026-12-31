@@ -1554,8 +1554,40 @@ static VkResult vk_queue_submit(const VkSubmitInfo* si, VkFence fence)
     return r;
 }
 
+/* Drift-free, zero-spin frame pacer (PS3_FPS_CAP=30, etc.). Prevents menus
+ * and light scenes from running uncapped and pre-heating mobile SoCs before
+ * heavy open-world frames; adds zero delay whenever a frame is already late. */
+static void vk_fps_cap_pace(void)
+{
+#if !defined(_WIN32)
+    static int64_t s_period_ns = -1;
+    if (__builtin_expect(s_period_ns < 0, 0)) {
+        const char* e = getenv("PS3_FPS_CAP");
+        const double fps = (e && *e) ? atof(e) : 0.0;
+        s_period_ns = (fps >= 1.0 && fps <= 240.0) ? (int64_t)(1e9 / fps) : 0;
+        if (s_period_ns > 0)
+            VK_LOG("frame pacer: PS3_FPS_CAP=%.1f (%.2f ms)\n", fps, (double)s_period_ns * 1e-6);
+    }
+    if (!s_period_ns) return;
+    static int64_t s_next_ns = 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const int64_t now = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+    if (s_next_ns > now) {
+        const int64_t rem = s_next_ns - now;
+        struct timespec req = { (time_t)(rem / 1000000000ll), (long)(rem % 1000000000ll) };
+        nanosleep(&req, NULL);
+        s_next_ns += s_period_ns;
+    } else {
+        /* Behind schedule: present immediately and re-anchor to avoid burst catchup. */
+        s_next_ns = now + s_period_ns;
+    }
+#endif
+}
+
 static VkResult vk_queue_present(const VkPresentInfoKHR* pi)
 {
+    vk_fps_cap_pace();
     vk_sq_drain();
     pthread_mutex_lock(&s_vk.queue_mu);
     const VkResult r = pvkQueuePresentKHR(s_vk.queue, pi);
@@ -3002,9 +3034,48 @@ static void vk_window_open(const char* title)
            SDL_GetCurrentVideoDriver(), n);
 }
 
+#if defined(__ANDROID__)
+#include <SDL2/SDL_syswm.h>
+/* PS3_SURFACE_FPS=<n> (Android; unset = nothing is asked): tells the system the
+ * window shows n frames a second (ANativeWindow_setFrameRate, API 30+, looked
+ * up at run time), so the compositor may run the panel at a lower rate (e.g.
+ * 60 Hz instead of 120) -- less display and compositor power. It changes no
+ * frame: presents land on the refreshes the panel has. Asked again whenever
+ * the surface is made. From the inFAMOUS 1 port (toolkit 0aa261f). */
+static void vk_surface_fps_hint(void)
+{
+    static double fps = -1.0;
+    if (fps < 0.0) { const char* e = getenv("PS3_SURFACE_FPS"); fps = (e && *e) ? atof(e) : 0.0; }
+    if (fps < 1.0 || fps > 240.0 || !s_vk.window) return;
+    SDL_SysWMinfo wm; SDL_VERSION(&wm.version);
+    if (!SDL_GetWindowWMInfo(s_vk.window, &wm) || wm.subsystem != SDL_SYSWM_ANDROID || !wm.info.android.window) {
+        VK_LOG("PS3_SURFACE_FPS: no native window (%s)\n", SDL_GetError());
+        return;
+    }
+    typedef int32_t (*fr2_fn)(void*, float, int8_t, int8_t);
+    typedef int32_t (*fr1_fn)(void*, float, int8_t);
+    /* Not RTLD_DEFAULT: in an app that only searches the global group (app_process
+     * and its deps), not the classloader namespace libmain/libandroid live in, so
+     * the lookup came back empty (-1, "not available"). Ask libandroid itself. */
+    void* la = dlopen("libandroid.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!la) la = dlopen("libandroid.so", RTLD_NOW);
+    fr2_fn fr2 = la ? (fr2_fn)dlsym(la, "ANativeWindow_setFrameRateWithChangeStrategy") : NULL;
+    fr1_fn fr1 = la ? (fr1_fn)dlsym(la, "ANativeWindow_setFrameRate") : NULL;
+    /* compatibility FIXED_SOURCE (1): the content has its own rate; strategy ALWAYS (1) */
+    const int32_t r = fr2 ? fr2(wm.info.android.window, (float)fps, 1, 1)
+                    : fr1 ? fr1(wm.info.android.window, (float)fps, 1) : -1;
+    VK_LOG("PS3_SURFACE_FPS: asked for %.1f fps (%s): %d\n", fps,
+           fr2 ? "setFrameRateWithChangeStrategy" : fr1 ? "setFrameRate" : "not available", (int)r);
+}
+#else
+static void vk_surface_fps_hint(void) {}
+#endif
+
 static int vk_create_window_surface(void)
 {
-    return SDL_Vulkan_CreateSurface(s_vk.window, s_vk.instance, &s_vk.surface) ? 0 : -1;
+    if (!SDL_Vulkan_CreateSurface(s_vk.window, s_vk.instance, &s_vk.surface)) return -1;
+    vk_surface_fps_hint();
+    return 0;
 }
 
 static void vk_window_drawable_size(int* w, int* h)
@@ -3359,12 +3430,9 @@ static u32      s_rs_hw, s_rs_hh;
 static u32 vk_rs(u32 v) { return s_rs_on ? (u32)((float)v * s_rs + 0.5f) : v; }
 static float vk_rsf(float v) { return s_rs_on ? v * s_rs : v; }
 
-static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
+static void vk_record_window_blit_from(VkCommandBuffer cb, u32 idx,
+                                       VkImage src_img, u32 src_w, u32 src_h)
 {
-    /* PS3_RES_SCALE: the scaled frame, not the guest-sized copy. */
-    const int hi = s_rs_on && s_rs_hi.img && s_vk.eng_active;   /* the engine fills it */
-    const VkImage src_img = hi ? s_rs_hi.img : s_vk.color.img;
-    const u32 src_w = hi ? s_rs_hw : s_vk.width, src_h = hi ? s_rs_hh : s_vk.height;
     vk_barrier_image_on(cb, src_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
     VkImageMemoryBarrier b = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -3398,6 +3466,15 @@ static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
     b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                           0, 0, NULL, 0, NULL, 1, &b);
+}
+
+static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
+{
+    /* PS3_RES_SCALE: the scaled frame, not the guest-sized copy. */
+    const int hi = s_rs_on && s_rs_hi.img && s_vk.eng_active;   /* the engine fills it */
+    const VkImage src_img = hi ? s_rs_hi.img : s_vk.color.img;
+    const u32 src_w = hi ? s_rs_hw : s_vk.width, src_h = hi ? s_rs_hh : s_vk.height;
+    vk_record_window_blit_from(cb, idx, src_img, src_w, src_h);
 }
 
 /* Blit the offscreen target into the next swapchain image and present it. */
@@ -3980,13 +4057,15 @@ static int vk_eng_make_view(VkImage img, VkFormat fmt, u32 levels, VkComponentMa
 
 static void vk_pt_start(void);
 static void vk_pt_stop(void);
+static int vk_fg_start(void);    /* PS3_FRAMEGEN (rsx_vk_framegen.h): 0 when off */
+static void vk_fg_stop(void);
 static int vk_eng_init(void* user, u32 width, u32 height)
 {
     (void)user; (void)width; (void)height;
     memset(s_eobj, 0, sizeof s_eobj);
     memset(&s_eng_bound, 0, sizeof s_eng_bound);
     if (!s_vk.device) return -1;
-    if (rsx_present_thread_requested()) vk_pt_start();
+    if (!vk_fg_start() && rsx_present_thread_requested()) vk_pt_start();
     return 0;
 }
 
@@ -4581,6 +4660,7 @@ static void vk_pt_discard(void* user, uint32_t slot)
 
 static void vk_pt_stop(void)
 {
+    vk_fg_stop();   /* PS3_FRAMEGEN's presenter, which borrows the stage ring below */
     __atomic_store_n(&s_vpt.stopping, 1, __ATOMIC_RELEASE);
     rsx_present_thread_destroy(s_vpt.pt);   /* joins; discards what is still staged */
     s_vpt.pt = NULL;
@@ -4637,6 +4717,9 @@ static void vk_pt_start(void)
 
 static u32 vk_post_frame(void* user, u32 surface);   /* the post passes, below */
 
+/* PS3_FRAMEGEN: frame generation (ZeroFG) and its presenter. */
+#include "rsx_vk_framegen.h"
+
 /* The named surface becomes the frame: blit it onto the display image, then
  * the existing present does the readback, the PPM dump and the window. */
 static void vk_eng_present(void* user, u32 surface)
@@ -4649,6 +4732,11 @@ static void vk_eng_present(void* user, u32 surface)
     vk_clr_resolve_all();             /* whatever is shown, and whatever the post passes read */
     if (s_dq_n) vk_dq_drain(0);
     vk_vb_present_drain();
+    if (vk_fg_present(user, surface)) {   /* PS3_FRAMEGEN: staged for its presenter (rsx_vk_framegen.h) */
+        s_g.last_draws = s_g.draws;
+        s_g.draws = 0;
+        return;
+    }
     if (s_vpt.pt) {   /* present thread: stage the surface and return (above) */
         if (s_eb_pending) vk_eng_flush();
         (void)rsx_present_thread_submit(s_vpt.pt, surface);
@@ -9348,15 +9436,26 @@ static const char s_vk_gl_ps[] =
     "    float4 nr = round(rsx_tex[0].Load(int3(px, 0)) * 255.0);\n"
     "    float3 N = normalize(nr.rgb * (2.0 / 255.0) - 1.0);\n"
     "    float s = exp2(nr.a * (8.0 / 255.0) - 0.88896);\n"
+    "    float spec_scale = 1.0 + (25.0 / 27.0) * s;\n"
     "    float3 V = -normalize(P);\n"
     "    float3 acc = float3(0, 0, 0); float sp = 0.0;\n"
     "    int n = int(misc.y);\n"
     "    for (int k = 0; k < n; k++) {\n"
-    "        float4 pt = L[k * 4 + 0], ci = L[k * 4 + 1], oc = L[k * 4 + 2], dr = L[k * 4 + 3];\n"
-    "        float3 Lv = pt.xyz - P; float d = length(Lv); float3 l = Lv / d;\n"
-    "        float ndl = max(dot(N, l), 0.0);\n"
+    "        float4 pt = L[k * 4 + 0], oc = L[k * 4 + 2];\n"
+    "        float3 Lv = pt.xyz - P;\n"
+    "        float d2 = dot(Lv, Lv);\n"
+    "        float maxr = max(oc.x, 0.0);\n"
+    "        if (d2 >= maxr * maxr) continue;\n"
+    "        float ndlv = dot(N, Lv);\n"
+    "        if (ndlv <= 0.0) continue;\n"
+    "        float rcp_d = rsqrt(d2);\n"
+    "        float d = d2 * rcp_d;\n"
+    "        float3 l = Lv * rcp_d;\n"
+    "        float ndl = ndlv * rcp_d;\n"
+    "        float4 ci = L[k * 4 + 1];\n"
     "        float att = saturate((oc.x - d) / (oc.x - ci.w)); att *= att;\n"
     "        if (pt.w > 1.5) {\n"
+    "            float4 dr = L[k * 4 + 3];\n"
     "            float c = saturate((dot(-l, dr.xyz) - oc.z) * -oc.y);\n"
     "            att *= c * c * (d > oc.w ? 1.0 : 0.0);\n"
     "        }\n"
@@ -9364,8 +9463,10 @@ static const char s_vk_gl_ps[] =
     "        if (w <= 0.0) continue;\n"
     "        float3 C = ci.xyz * misc.x;\n"
     "        float ndh = max(dot(N, normalize(l + V)), 0.0);\n"
+    "        float t = 1.0 / (1.0 + s * (1.0 - ndh));\n"
+    "        t *= t; t *= t; t *= t;\n"
     "        acc += w * C;\n"
-    "        sp += w * length(C) * (1.0 + 25.0 / 27.0 * s) * pow(1.0 + s * (1.0 - ndh), -8.0);\n"
+    "        sp += w * length(C) * spec_scale * t;\n"
     "    }\n"
     "    const float K = 0.35355339 * 255.0;\n"
     "    float3 q = sqrt(acc);\n"
@@ -9451,7 +9552,7 @@ static const char s_vk_ssao_ao_ps[] = VK_SSAO_HEAD
     "    float hz = D0.w * q;\n"
     "    float e0 = E0.x * ssao_recip(q), e1 = E0.y * q;\n"
     "    float acc = 0.0;\n"
-    "    for (int k = 0; k < 12; k++) {\n"
+    "    [unroll] for (int k = 0; k < 12; k++) {\n"
     "        int tx = p.x + int(floor(mad(sx_(k), sx, bx)));\n"
     "        int ty = p.y + int(floor(mad(sy_(k), sy, by)));\n"
     "        float ds = rsx_tex[0].Load(int3(clamp(int2(tx, ty), int2(0, 0), hm), 0)).r;\n"
@@ -9472,7 +9573,7 @@ static const char s_vk_ssao_blur_ps[] = VK_SSAO_HEAD
     "    float d0 = rsx_tex[1].Load(int3(p, 0)).r;\n"
     "    float kk = blur.x * ssao_recip(d0);\n"
     "    float w[5], a[5];\n"
-    "    for (int o = -2; o <= 2; o++) {\n"
+    "    [unroll] for (int o = -2; o <= 2; o++) {\n"
     "        int2 s = clamp(p + o * dir, int2(0, 0), hm);\n"
     "        a[o + 2] = round(rsx_tex[0].Load(int3(s, 0)).r * 255.0);\n"
     "        w[o + 2] = max(0.0, mad(-abs(rsx_tex[1].Load(int3(s, 0)).r - d0), kk, 1.0)) * ((o == -2 || o == 2) ? blur.y : blur.z);\n"
@@ -9505,7 +9606,7 @@ static const char s_vk_ssao_up_ps[] = VK_SSAO_HEAD
     "    float bw[4]  = { 9.0, 3.0, 3.0, 1.0 };\n"
     "    float eps[4] = { asfloat(0x3A6BEDFAu), asfloat(0x399D4952u), asfloat(0x399D4952u), asfloat(0x38D1B717u) };\n"
     "    float num = 0.0, den = 0.0;\n"
-    "    for (int k = 0; k < 4; k++) {\n"
+    "    [unroll] for (int k = 0; k < 4; k++) {\n"
     "        int2 t = clamp(b + off[k], int2(0, 0), hm);\n"
     "        float w = mad(max(0.0, mad(-abs(rsx_tex[1].Load(int3(t, 0)).r - Z), kz, 1.0)), bw[k], eps[k]);\n"
     "        num = mad(w, round(rsx_tex[0].Load(int3(t, 0)).r * 255.0), num);\n"
@@ -9923,7 +10024,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
 
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                               .pApplicationName = "ps3recomp", .pEngineName = "ps3recomp RSX",
-                              .apiVersion = VK_API_VERSION_1_0 };
+                              .apiVersion = vk_fg_instance_api() };   /* 1.0; 1.3 for PS3_FRAMEGEN */
     VkInstanceCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
                                 .pApplicationInfo = &app };
     if (s_vk.windowed) {
@@ -9931,6 +10032,12 @@ static int vk_init_all(u32 width, u32 height, const char* title)
         ci.ppEnabledExtensionNames = s_vk.inst_exts;
     }
     VkResult ir = pvkCreateInstance(&ci, NULL, &s_vk.instance);
+    if (ir != VK_SUCCESS && app.apiVersion != VK_API_VERSION_1_0 && s_fg.inst_api) {
+        /* PS3_FRAMEGEN's 1.3 refused: 1.0 as normal */
+        vk_fg_instance_refused(ir);
+        app.apiVersion = VK_API_VERSION_1_0;
+        ir = pvkCreateInstance(&ci, NULL, &s_vk.instance);
+    }
     if (ir != VK_SUCCESS && s_vk.windowed) {
         vk_window_drop("vkCreateInstance with the surface extensions failed");
         ci.enabledExtensionCount = 0;
@@ -9988,7 +10095,10 @@ static int vk_init_all(u32 width, u32 height, const char* title)
         pvkGetPhysicalDeviceProperties(s_vk.phys, &dp);
         s_vk_max_aniso = dp.limits.maxSamplerAnisotropy;
     }
-    VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+    /* PS3_FRAMEGEN: synchronization2 (+ shaderFloat16) chained and
+     * shaderStorageImageExtendedFormats in `want`; NULL and nothing changed when off. */
+    const void* fg_next = vk_fg_device_prepare(&want);
+    VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = fg_next,
                                .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
                                .enabledExtensionCount = s_vk.windowed ? 1u : 0u,
                                .ppEnabledExtensionNames = s_vk.windowed ? dev_exts : NULL,
@@ -10007,7 +10117,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
             const char* exts[2]; u32 n_ext = 0;
             if (s_vk.windowed) exts[n_ext++] = dev_exts[0];
             exts[n_ext++] = roaa_name;
-            vk_roaa_features roaa = { VK_ROAA_FEATURES_TYPE, NULL, VK_TRUE, VK_FALSE, VK_FALSE };
+            vk_roaa_features roaa = { VK_ROAA_FEATURES_TYPE, (void*)fg_next, VK_TRUE, VK_FALSE, VK_FALSE };
             VkDeviceCreateInfo dci2 = dci;
             dci2.enabledExtensionCount = n_ext; dci2.ppEnabledExtensionNames = exts; dci2.pNext = &roaa;
             const VkResult r2 = pvkCreateDevice(s_vk.phys, &dci2, NULL, &s_vk.device);
@@ -10017,8 +10127,15 @@ static int vk_init_all(u32 width, u32 height, const char* title)
                           roaa_name, (int)r2); }
         }
     }
-    if (!s_vk.roaa_ok)
-    VK_CHECK(pvkCreateDevice(s_vk.phys, &dci, NULL, &s_vk.device), "vkCreateDevice");
+    if (!s_vk.roaa_ok) {
+        VkResult dr = pvkCreateDevice(s_vk.phys, &dci, NULL, &s_vk.device);
+        if (dr != VK_SUCCESS && fg_next) {   /* PS3_FRAMEGEN's features refused: the device as always */
+            s_vk.device = VK_NULL_HANDLE;
+            vk_fg_device_refused(&want, &dci, dr);
+            dr = pvkCreateDevice(s_vk.phys, &dci, NULL, &s_vk.device);
+        }
+        if (dr != VK_SUCCESS) { VK_LOG("%s failed (VkResult %d)\n", "vkCreateDevice", (int)dr); return -1; }
+    }
 #ifdef RSX_BE_INFAMOUS_ENGINE
     if (vk_fbf_mode())
         VK_LOG("framebuffer fetch: on (input attachments, %s; %s)\n",

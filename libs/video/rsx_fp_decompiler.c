@@ -840,15 +840,26 @@ static int rsx_fp_decompile_internal(
      * Emitting the preamble here would mean guessing it. */
     Out o = { out, out_size, 0, 1 };
     out[0] = '\0';
-    out_puts(&o,
-        "    float4 r[48]; float4 h[48];\n"
+    /* PS3RECOMP_FP16_HREGS=1 (opt-in): declare RSX's FP16 half-register bank h[]
+     * as min16float4 (SPIR-V RelaxedPrecision -> native FP16 on Adreno: 2x ALU,
+     * half GPR pressure, lower GPU heat). Default 0 keeps float4. */
+    static int s_fp16_hregs = -1;
+    if (s_fp16_hregs < 0) {
+        const char* e = getenv("PS3RECOMP_FP16_HREGS");
+        s_fp16_hregs = (e && e[0] == '1') ? 1 : 0;
+    }
+    out_puts(&o, s_fp16_hregs
+        ? "    float4 r[48]; min16float4 h[48];\n"
+          "    [unroll] for (int _i = 0; _i < 48; _i++) { r[_i] = (float4)0; h[_i] = (min16float4)0; }\n"
+          "    float4 cc0 = (float4)0; float4 cc1 = (float4)0;\n"
+        : "    float4 r[48]; float4 h[48];\n"
         /* Fully initialise both register files: RSX programs routinely read a
          * register lane before writing it (the hardware reads undefined), but
          * HLSL rejects use-before-init (error X4000). Zero everything. */
-        "    [unroll] for (int _i = 0; _i < 48; _i++) { r[_i] = (float4)0; h[_i] = (float4)0; }\n"
+          "    [unroll] for (int _i = 0; _i < 48; _i++) { r[_i] = (float4)0; h[_i] = (float4)0; }\n"
         /* Condition-code registers for exec_if predication / set_cond. Reset
          * to 0 (NV40 CC power-up state). Dead in non-predicated programs. */
-        "    float4 cc0 = (float4)0; float4 cc1 = (float4)0;\n");
+          "    float4 cc0 = (float4)0; float4 cc1 = (float4)0;\n");
     /* RSX_FP_DEBUG=<structural hash hex>:<n>:<reg[.swz]>: in that program,
      * copy register <reg> (r3, h1, h1.wwww ...) right after its <n>-th
      * emitted instruction into _rsx_dbg and return _rsx_dbg as colour target

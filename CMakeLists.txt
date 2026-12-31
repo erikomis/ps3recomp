@@ -216,6 +216,43 @@ if(PS3RECOMP_RSX_VULKAN)
     target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_RSX_VULKAN)
     target_link_libraries(ps3recomp_runtime PUBLIC ${CMAKE_DL_LIBS})
     message(STATUS "  Vulkan:       RSX backend enabled (rsx_vulkan_backend.c, headers in ${PS3RECOMP_VULKAN_INCLUDE_DIR})")
+
+    # Frame generation, opt in at run time with PS3_FRAMEGEN=1|2
+    # (libs/video/rsx_vk_framegen.h), on ZeroFG 1.3 (third_party/zerofg,
+    # Apache-2.0, see its VERSION.txt). Its shaders ship as SPIR-V headers, so
+    # the build needs no shader tools, and it calls Vulkan only through the
+    # backend's vkGetInstanceProcAddr, so it links against no loader. Built
+    # wherever the Vulkan backend is; PS3_FRAMEGEN unset runs none of it.
+    option(PS3RECOMP_FRAMEGEN "Build ZeroFG frame generation into the Vulkan backend (PS3_FRAMEGEN)" ON)
+    # ZeroFG names VK_FORMAT_A8_UNORM_KHR (headers 1.3.268 and later; the NDK
+    # r29's are 1.3.275). Older headers: built without it.
+    set(_ps3_fg_build ${PS3RECOMP_FRAMEGEN})
+    file(STRINGS "${PS3RECOMP_VULKAN_INCLUDE_DIR}/vulkan/vulkan_core.h" _ps3_vk_hv
+         REGEX "^#define VK_HEADER_VERSION [0-9]+")
+    string(REGEX MATCH "[0-9]+$" _ps3_vk_hv "${_ps3_vk_hv}")
+    if(_ps3_fg_build AND _ps3_vk_hv AND _ps3_vk_hv LESS 268)
+        message(STATUS "  Vulkan:       frame generation not built: Vulkan headers 1.3.${_ps3_vk_hv}, ZeroFG needs 1.3.268+")
+        set(_ps3_fg_build OFF)
+    endif()
+    if(_ps3_fg_build)
+        set(PS3_ZEROFG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zerofg")
+        set(PS3_ZEROFG_SOURCES
+            "${PS3_ZEROFG_DIR}/src/zerofg.cc"
+            "${PS3_ZEROFG_DIR}/src/df/df_context.cc"
+            "${PS3_ZEROFG_DIR}/src/hud/hud_layer.cc")
+        target_sources(ps3recomp_runtime PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_framegen.cpp" ${PS3_ZEROFG_SOURCES})
+        # Include paths for these files only, as for imgui above.
+        set_source_files_properties(${PS3_ZEROFG_SOURCES} PROPERTIES
+            COMPILE_OPTIONS "-w"   # upstream code
+            INCLUDE_DIRECTORIES "${PS3_ZEROFG_DIR}/include;${PS3_ZEROFG_DIR}/src;${PS3_ZEROFG_DIR}/shaders/prebuilt/rc3")
+        set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_framegen.cpp" PROPERTIES
+            INCLUDE_DIRECTORIES "${PS3_ZEROFG_DIR}/include")
+        # Only the backend needs to know (no rebuild of the rest of the runtime).
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vulkan_backend.c"
+                     APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_HAVE_FRAMEGEN=1)
+        message(STATUS "  Vulkan:       frame generation built in (ZeroFG 1.3); opt in with PS3_FRAMEGEN=1 or 2")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
