@@ -399,6 +399,7 @@ typedef struct {
     uint32_t spurs_extra;        /* threads added on top */
     uint32_t spurs_ea;           /* the CellSpurs instance (kernel arg r4) */
     int      spurs_fixup_started;
+    int32_t  prio;               /* as sys_spu_thread_group_create got it (ps3_android_spu_thread_group) */
 } spu_group_t;
 
 static spu_group_t  s_spu_groups[MAX_SPU_GROUPS];
@@ -643,6 +644,7 @@ static int64_t sys_spu_thread_group_create_handler(ppu_context* ctx)
     g->num_threads = num;
     g->type        = gtype;
     g->has_sched   = sched;
+    g->prio        = prio;
     if (!nsize) name_ea = 0;
     if (name_ea && vm_base) {
         const char* src = (const char*)(vm_base + name_ea);
@@ -1038,6 +1040,24 @@ static void spu_group_reap(spu_group_t* g)
     }
 }
 
+/* Android: which SPU thread group a host thread runs (the port places threads
+ * by it, e.g. the audio middleware's one-thread SPURS group on the slow cores).
+ * Weak: a port without it links and nothing happens. Called on the new host
+ * thread itself, before ps3_host_qos_self. Scheduling only. */
+#if defined(__ANDROID__)
+extern void ps3_android_spu_thread_group(uint32_t group_id, uint32_t index, uint32_t group_threads,
+                                         int32_t group_prio, const char* group_name) __attribute__((weak));
+static void spu_note_group_self(const spu_thread_t* t)
+{
+    if (!ps3_android_spu_thread_group) return;
+    const spu_group_t* g = spu_find_group(t->group_id);
+    ps3_android_spu_thread_group(t->group_id, t->index, g ? g->num_threads : 0u,
+                                 g ? g->prio : -1, g ? g->name : "");
+}
+#else
+static inline void spu_note_group_self(const spu_thread_t* t) { (void)t; }
+#endif
+
 /* Host-thread entry for a thread running its image's own lifted SPU code.
  *
  * Everything SPU here is in runtime/spu/spu_lifted_thread.c; this is the part
@@ -1053,6 +1073,7 @@ static void* spu_exec_thread_proc(void* arg)
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }  /* let SO reach the reporter */
 #endif
     spu_thread_t* t = (spu_thread_t*)arg;
+    spu_note_group_self(t);  /* Android: the port's thread placement (weak hook) */
     ps3_host_qos_self(1);   /* PS3_QOS (host_qos.h): the SPUs set the frame rate */
     /* PS3_HOT_QOS=1: on an SPU-bound title these threads are the frame-rate
      * ceiling, and at the default QoS macOS is free to run them on the
@@ -1093,6 +1114,7 @@ static void* spu_fallback_thread_proc(void* arg)
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }  /* let SO reach the reporter */
 #endif
     spu_thread_t* t = (spu_thread_t*)arg;
+    spu_note_group_self(t);  /* Android: the port's thread placement (weak hook) */
     ps3_host_qos_self(1);   /* PS3_QOS (host_qos.h) */
     int32_t rc = 0;
     if (t->fb_handler) {

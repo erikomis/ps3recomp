@@ -683,6 +683,40 @@ static void audio_notify_event_queues(void)
     }
 }
 
+/* PS3_AUDIO_STATS=1 (diagnostic, off by default): every 5 s, how the mix
+ * kept up -- blocks mixed a second (real time 187.5), the share of silent
+ * blocks, dropouts (a run of 1..16 silent blocks between sounding ones: the
+ * guest's mixer did not write a block in time, since a consumed block is
+ * cleared), and the times the host device had less than one block queued
+ * when the next was mixed (an audible gap on the host side). Reads only. */
+#ifndef _WIN32
+static void audio_stats_block(unsigned long long queued)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3_AUDIO_STATS"); on = (e && e[0] == '1') ? 1 : 0; }
+    if (!on) return;
+    static struct timespec t0;
+    static unsigned n, silent, drops, starved, run, ever;
+    struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+    if (!t0.tv_sec && !t0.tv_nsec) t0 = now;
+    int nz = 0;
+    for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) if (s_mix_buffer[i] != 0.0f) { nz = 1; break; }
+    n++;
+    if (!nz) { silent++; run++; }
+    else {
+        if (ever && run >= 1 && run <= 16) drops++;
+        run = 0; ever = 1;
+    }
+    if (ever && queued < CELL_AUDIO_BLOCK_SAMPLES) starved++;
+    const double dt = (double)(now.tv_sec - t0.tv_sec) + (double)(now.tv_nsec - t0.tv_nsec) * 1e-9;
+    if (dt >= 5.0) {
+        fprintf(stderr, "[audio-stats] %.1f blocks/s (real time 187.5), silent %.1f%%, dropouts %u, host queue under one block %u (last %.1f s)\n",
+                n / dt, n ? 100.0 * silent / n : 0.0, drops, starved, dt);
+        n = silent = drops = starved = 0; t0 = now;
+    }
+}
+#endif
+
 #ifdef _WIN32
 static unsigned __stdcall audio_mix_thread_func(void* arg)
 {
@@ -795,6 +829,7 @@ static void* audio_mix_thread_func(void* arg)
         }
         mixed++;
         audio_mix_one_block();
+        audio_stats_block(queued);
         audio_submit_mix();
         audio_notify_event_queues();
     }

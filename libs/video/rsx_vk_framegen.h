@@ -1119,8 +1119,23 @@ static int vk_fg_present(void* user, u32 surface)
     /* The post passes as the path frame generation stands in for: the present
      * thread's skips them, the ordinary present runs them. */
     if (s_fg.post) surface = vk_post_frame(user, surface);
-    if (s_eb_pending) vk_eng_flush();           /* the copy below is queued behind the batch */
+    /* The copy below is queued behind the batch (one queue, and the copy
+     * starts after a full barrier); VK_FLUSH_NOWAIT: a batch-end flush that
+     * need not wait for the GPU, as the present thread's path. */
+    if (s_eb_pending) vk_eng_flush_cap();
     vk_fg_stage(surface);
+    /* PS3RECOMP_VK_FPS / VK_PRESENT_PROF: the presenter's own presents never
+     * reach vk_present_window, so count the real frames here ([RSX FPS]
+     * display = real frames a second, with the in-run A/B's ab= tag) and
+     * report the walker's per-frame waits once per real frame. */
+    if (s_vk.fps_on) {
+        pthread_mutex_lock(&s_vk.present_mu);
+        metal_frame_rate_guest(&s_vk.fps);
+        metal_frame_rate_presented(&s_vk.fps, vk_now_seconds());
+        vk_fps_report(0);
+        pthread_mutex_unlock(&s_vk.present_mu);
+    }
+    if (vk_pp_on()) vk_pp_note();
     /* PS3_FPS_CAP caps the REAL frames here (the presenter's own presents
      * never go through vk_queue_present): e.g. PS3_FPS_CAP=20 with
      * PS3_FRAMEGEN=1 keeps the game at a steady 20 and shows 30. The frame is
